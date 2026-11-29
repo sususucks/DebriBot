@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Torrent results</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #fff);
+    --bg2: var(--tg-theme-secondary-bg-color, #f2f2f7);
+    --fg: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #7a7a85);
+    --btn: var(--tg-theme-button-color, #2481cc);
+    --btnfg: var(--tg-theme-button-text-color, #fff);
+    --ok: #2e9d57; --warn: #c27a00;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.35 -apple-system, system-ui, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  nav { position: sticky; top: 0; z-index: 3; display: flex; background: var(--bg); border-bottom: 1px solid var(--bg2); }
+  nav button { flex: 1; border: 0; background: none; color: var(--hint); padding: 10px; font-size: 14px; font-weight: 600; border-bottom: 2px solid transparent; }
+  nav button.on { color: var(--btn); border-bottom-color: var(--btn); }
+  header { position: sticky; top: 41px; z-index: 2; background: var(--bg); padding: 8px 10px; border-bottom: 1px solid var(--bg2); }
+  form { display: flex; gap: 6px; }
+  input[type=search] { flex: 1; min-width: 0; padding: 8px 10px; font-size: 15px; border-radius: 8px; border: 1px solid var(--bg2); background: var(--bg2); color: var(--fg); }
+  .go { background: var(--btn); color: var(--btnfg); border: 0; border-radius: 8px; padding: 0 14px; font-size: 14px; font-weight: 600; }
+  .chips { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; scrollbar-width: none; }
+  .chips::-webkit-scrollbar { display: none; }
+  .pill { flex: none; border: 0; border-radius: 16px; padding: 5px 11px; font-size: 13px; background: var(--bg2); color: var(--fg); }
+  .pill.on { background: var(--btn); color: var(--btnfg); }
+  .filters { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin-top: 6px; }
+  select { width: 100%; padding: 6px 4px; font-size: 13px; border-radius: 8px; border: 1px solid var(--bg2); background: var(--bg2); color: var(--fg); }
+  .bar { display: flex; justify-content: space-between; align-items: center; color: var(--hint); font-size: 12px; margin-top: 6px; }
+  label.grp { display: flex; gap: 4px; align-items: center; }
+  #warn { display: none; margin-top: 6px; padding: 6px 8px; border-radius: 8px; background: var(--bg2); color: var(--warn); font-size: 12px; }
+  .row { padding: 10px; border-bottom: 1px solid var(--bg2); }
+  .main { display: flex; gap: 10px; align-items: center; }
+  .row.child { padding-left: 22px; background: var(--bg2); }
+  .info { flex: 1; min-width: 0; }
+  .title { word-break: break-word; font-weight: 500; }
+  .meta { color: var(--hint); font-size: 12.5px; margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+  .chip { background: var(--bg2); color: var(--fg); border-radius: 6px; padding: 0 6px; font-size: 12px; }
+  .row.child .chip { background: var(--bg); }
+  .poster { width: 46px; height: 69px; border-radius: 6px; object-fit: cover; flex: none; background: var(--bg2); }
+  .tm { font-size: 12.5px; color: var(--hint); margin-top: 2px; }
+  .rec { display: inline-block; background: #f5b301; color: #222; border-radius: 6px; padding: 0 6px; font-size: 12px; font-weight: 700; margin-right: 6px; }
+  .why { margin-top: 5px; font-size: 12.5px; color: var(--fg); background: var(--bg2); border-radius: 8px; padding: 5px 8px; }
+  .cached { color: var(--ok); font-weight: 600; }
+  button.add { background: var(--btn); color: var(--btnfg); border: 0; border-radius: 8px; padding: 9px 14px; font-size: 14px; font-weight: 600; }
+  button.add:disabled { opacity: .5; }
+  .more { background: none; border: 0; color: var(--btn); font-size: 13px; padding: 4px 0 0; }
+  #msg { padding: 28px 12px; text-align: center; color: var(--hint); }
+  #msg button { margin-top: 10px; }
+  .spin { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--bg2); border-top-color: var(--btn); border-radius: 50%; animation: s .8s linear infinite; vertical-align: -3px; margin-right: 6px; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .lhead { position: sticky; top: 41px; z-index: 2; background: var(--bg); padding: 8px 10px; border-bottom: 1px solid var(--bg2); }
+  #lq { width: 100%; padding: 8px 10px; font-size: 15px; border-radius: 8px; border: 1px solid var(--bg2); background: var(--bg2); color: var(--fg); }
+  #lmsg { padding: 28px 12px; text-align: center; color: var(--hint); }
+  .dup { color: var(--warn); }
+  .qh { padding: 12px 10px 4px; font-weight: 700; }
+  .qi { padding: 8px 10px; border-bottom: 1px solid var(--bg2); }
+  .qn { word-break: break-word; font-weight: 500; }
+  .pbar { height: 6px; border-radius: 3px; background: var(--bg2); margin: 6px 0 4px; overflow: hidden; }
+  .pbar > i { display: block; height: 100%; background: var(--btn); }
+  .pbar.bad > i { background: var(--warn); }
+  .qa { display: flex; gap: 8px; margin-top: 6px; }
+  .qa button, .clear { border: 0; border-radius: 8px; padding: 6px 12px; font-size: 13px; background: var(--bg2); color: var(--fg); }
+  .clear { margin: 10px; }
+  #toast { position: fixed; left: 12px; right: 12px; bottom: 14px; padding: 12px; border-radius: 10px; background: var(--fg); color: var(--bg); text-align: center; display: none; z-index: 5; }
+</style>
+</head>
+<body>
+<nav id="tabs"><button class="on" data-tab="results">🔎 Results</button><button data-tab="library">📚 Library</button><button data-tab="queue">📊 Queue</button></nav>
+<div id="resultsView">
+<header>
+  <form id="form"><input id="q" type="search" placeholder="Search torrents…" enterkeyhint="search" autocomplete="off"><button class="go" type="submit">Search</button></form>
+  <div class="chips" id="cats"></div>
+  <div class="filters">
+    <select id="quality"></select><select id="fmt"></select>
+    <select id="size">
+      <option value="">Any size</option><option value="0-1">&lt; 1 GB</option><option value="1-5">1–5 GB</option>
+      <option value="5-20">5–20 GB</option><option value="20-">&gt; 20 GB</option>
+    </select>
+    <select id="sort">
+      <option value="recommended">⭐ Recommended</option><option value="cached">⚡ Cached first</option>
+      <option value="quality">🎞 Highest quality</option><option value="seeders">🌱 Most seeders</option>
+      <option value="small">📉 Smallest size</option><option value="large">📈 Largest size</option>
+    </select>
+  </div>
+  <div class="bar"><span id="count"></span><label class="grp"><input type="checkbox" id="cachedf"> ⚡ Cached only</label><label class="grp"><input type="checkbox" id="group"> Group versions</label></div>
+  <div class="chips" id="hist"></div>
+  <div id="warn"></div>
+</header>
+<div id="list"></div>
+<div id="msg"><span class="spin"></span>Loading…</div>
+<div id="sentinel"></div>
+</div>
+<div id="libView" hidden>
+  <div class="lhead">
+    <input id="lq" type="search" placeholder="Search your library…" autocomplete="off">
+    <div class="chips" id="lcats"></div>
+    <div class="filters" style="grid-template-columns:1fr 1fr">
+      <select id="lsort"><option value="new">📅 Newest</option><option value="old">📅 Oldest</option><option value="name">🔤 Name A–Z</option><option value="size">📦 Largest</option></select>
+      <select id="ldup"><option value="">All entries</option><option value="1">♊ Duplicates only</option></select>
+    </div>
+    <div class="bar"><span id="lcount"></span><button class="pill" id="lsync" type="button">🔄 Sync</button></div>
+  </div>
+  <div id="llist"></div><div id="lmsg"></div><div id="lsent"></div>
+</div>
+<div id="queueView" hidden><div id="qbody"><div id="qmsg"></div></div></div>
+<div id="toast"></div>
+<script>
+const tg = window.Telegram.WebApp;
+tg.ready(); tg.expand();
+const token = new URLSearchParams(location.search).get("t") || "";
+const headers = { "Authorization": "tma " + tg.initData, "Content-Type": "application/json" };
+const $ = id => document.getElementById(id);
+const GB = 1024 ** 3, CHUNK = 20;
+const ICON = { All: "🔎", Movies: "🎬", "TV Shows": "📺", Games: "🎮", Anime: "🎌", Software: "💻", Other: "📚" };
+let data = null, all = [], blocks = [], rendered = 0, busy = false;
+
+const human = n => {
+  if (!n) return "? size";
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i > 1 ? 1 : 0) + " " + u[i];
+};
+function toast(text) {
+  const t = $("toast"); t.textContent = text; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = "none", 3500);
+}
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function pill(text, on, fn) { const b = el("button", "pill" + (on ? " on" : ""), text); b.type = "button"; b.onclick = fn; return b; }
+function fillSelect(id, label, values) {
+  const s = $(id), keep = s.value; s.innerHTML = "";
+  for (const [v, text] of [["", label], ...values.map(x => [x, x])]) { const o = el("option", "", text); o.value = v; s.appendChild(o); }
+  if (values.includes(keep)) s.value = keep;
+}
+const uniq = (key, order) => [...new Set(all.map(r => r[key]))].sort((a, b) => order ? order.indexOf(a) - order.indexOf(b) : a.localeCompare(b));
+
+// ---- server calls
+async function api(path, body) {
+  const res = await fetch(path, { method: body ? "POST" : "GET", headers, body: body ? JSON.stringify(body) : undefined });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(json.error || "HTTP " + res.status);
+  return json;
+}
+function setBusy(on, text) {
+  busy = on;
+  if (on) { $("list").innerHTML = ""; $("count").textContent = ""; $("msg").innerHTML = ""; $("msg").append(el("span", "spin"), text || "Searching…"); }
+}
+async function search(q, c) {
+  if (busy) return;
+  setBusy(true, "Searching " + (c && c !== "All" ? c + " " : "") + "indexers…");
+  try { load(await api("/api/search", { t: token, q, c })); }
+  catch (e) { fail(e.message, () => search(q, c)); }
+  busy = false;
+}
+function fail(message, retry) {
+  $("list").innerHTML = ""; $("count").textContent = ""; $("msg").innerHTML = "";
+  $("msg").append(document.createTextNode("⚠️ " + message));
+  if (retry) { const b = el("button", "go", "Retry"); b.style.padding = "8px 16px"; b.onclick = retry; $("msg").append(el("br"), b); }
+}
+
+// ---- rendering
+function load(payload) {
+  if (!load.init) { load.init = true; $("group").checked = !!payload.group; }  // default comes from /settings
+  data = payload; all = payload.results;
+  $("q").value = payload.query;
+  $("sort").value = payload.sort;
+  $("cats").innerHTML = "";
+  for (const c of payload.categories) $("cats").appendChild(pill((ICON[c] || "") + " " + c, c === payload.category, () => search(payload.query, c)));
+  $("hist").innerHTML = "";
+  if (payload.history.length) {
+    $("hist").appendChild(el("span", "chip", "🕘"));
+    for (const h of payload.history.slice(0, 8)) $("hist").appendChild(pill(h.q + (h.c !== "All" ? " · " + (ICON[h.c] || "") : ""), false, () => search(h.q, h.c)));
+  }
+  const warn = $("warn");
+  warn.style.display = payload.errors.length ? "block" : "none";
+  warn.textContent = payload.errors.length ? "⚠️ Unavailable: " + payload.errors.join(" · ") : "";
+  fillSelect("quality", "Any quality", uniq("quality", ["Remux", "2160p", "1080p", "720p", "480p", "CAM", "Other"]));
+  fillSelect("fmt", "Any format", uniq("fmt"));
+  apply();
+}
+
+const SORTS = {
+  recommended: (a, b) => b.score - a.score || b.seeders - a.seeders,
+  cached: (a, b) => (b.cached === true) - (a.cached === true) || b.score - a.score,
+  quality: (a, b) => b.qscore - a.qscore || b.seeders - a.seeders,
+  seeders: (a, b) => b.seeders - a.seeders || b.score - a.score,
+  large: (a, b) => b.size - a.size,
+  small: (a, b) => (a.size || Infinity) - (b.size || Infinity),
+};
+
+function apply() {
+  if (!data) return;
+  const q = $("quality").value, f = $("fmt").value, cachedOnly = $("cachedf").checked;
+  const [lo, hi] = ($("size").value || "-").split("-").map(x => x === "" ? null : Number(x) * GB);
+  const shown = all.filter(r =>
+    (!q || r.quality === q) && (!f || r.fmt === f) && (!cachedOnly || r.cached === true) &&
+    (lo == null || r.size >= lo) && (hi == null || r.size < hi)).sort(SORTS[$("sort").value]);
+  // group versions of the same title/year/episode: best (in current order) leads
+  blocks = [];
+  if ($("group").checked) {
+    const by = new Map();
+    for (const r of shown) {
+      const k = r.group || ("#" + r.i);
+      if (!by.has(k)) { const b = { lead: r, rest: [] }; by.set(k, b); blocks.push(b); } else by.get(k).rest.push(r);
+    }
+  } else for (const r of shown) blocks.push({ lead: r, rest: [] });
+  $("list").innerHTML = ""; rendered = 0;
+  $("count").textContent = shown.length + " of " + all.length + " results" + (data.category !== "All" ? " · " + data.category : "");
+  $("msg").innerHTML = "";
+  if (!shown.length) {
+    $("msg").textContent = all.length ? "No results match these filters." : "No results found. Try another category or different words.";
+  }
+  more();
+}
+
+function more() {
+  for (const b of blocks.slice(rendered, rendered + CHUNK)) $("list").appendChild(block(b));
+  rendered = Math.min(blocks.length, rendered + CHUNK);
+}
+
+function block(b) {
+  const wrap = el("div");
+  wrap.appendChild(row(b.lead, false, b.rest.length, b.rest.length ? () => {
+    const open = wrap.dataset.open === "1"; wrap.dataset.open = open ? "0" : "1";
+    wrap.querySelectorAll(".child").forEach(c => c.style.display = open ? "none" : "block");
+    more.textContent = (open ? "▾ " : "▴ ") + b.rest.length + " more version" + (b.rest.length > 1 ? "s" : "");
+  } : null));
+  const more = wrap.querySelector(".more");
+  for (const r of b.rest) { const c = row(r, true); c.style.display = "none"; wrap.appendChild(c); }
+  return wrap;
+}
+
+function row(r, child, nMore, toggle) {
+  const rowEl = el("div", "row" + (child ? " child" : ""));
+  const main = el("div", "main"), info = el("div", "info");
+  if (r.tmdb && r.tmdb.poster && !child) { const img = el("img", "poster"); img.src = r.tmdb.poster; img.loading = "lazy"; img.alt = ""; main.appendChild(img); }
+  const title = el("div", "title");
+  if (r.rec) title.appendChild(el("span", "rec", "⭐ Recommended"));
+  title.appendChild(document.createTextNode(r.title));
+  const meta = el("div", "meta");
+  if (r.inlib) meta.appendChild(el("span", "chip", "📥 In library"));
+  if (r.cached === true) meta.appendChild(el("span", "cached", "⚡ Cached"));
+  else if (r.cached === false) meta.appendChild(el("span", "", "☁ Not cached"));
+  meta.appendChild(el("span", "", human(r.size)));
+  meta.appendChild(el("span", "chip", r.quality));
+  if (r.exts && r.exts.length) meta.appendChild(el("span", "chip", "🗂 " + r.exts.join("/")));  // real files (cached on the debrid)
+  else if (r.fmt !== "Unknown") meta.appendChild(el("span", "chip", r.fmt));  // guessed from the title
+  meta.appendChild(el("span", "", "🌱 " + r.seeders));
+  meta.appendChild(el("span", "", "🧲 " + r.leechers));
+  meta.appendChild(el("span", "", r.source));
+  if (r.season) meta.insertBefore(el("span", "chip", "📺 " + r.season), meta.firstChild);
+  info.append(title, meta);
+  if (r.tmdb && !child) info.insertBefore(el("div", "tm", (r.tmdb.kind === "tv" ? "📺 " : "🎬 ") + r.tmdb.title + (r.tmdb.year ? " (" + r.tmdb.year + ")" : "") + (r.tmdb.rating ? " · ★ " + r.tmdb.rating : "")), title);
+  if (r.tmdb && !child && r.tmdb.overview) info.appendChild(el("div", "tm", r.tmdb.overview.slice(0, 140) + (r.tmdb.overview.length > 140 ? "…" : "")));
+  if (r.label) info.appendChild(el("div", "meta", "🎞 " + r.label));
+  if (r.rec && r.reason) info.appendChild(el("div", "why", "💡 " + r.reason));
+  if (toggle) { const m = el("button", "more", "▾ " + nMore + " more version" + (nMore > 1 ? "s" : "")); m.type = "button"; m.onclick = toggle; info.appendChild(m); }
+  const btn = el("button", "add", "Add"); btn.onclick = () => add(r, btn);
+  main.append(info, btn); rowEl.appendChild(main);
+  return rowEl;
+}
+
+async function add(r, btn) {
+  btn.disabled = true; btn.textContent = "…";
+  try {
+    const data = await api("/api/add", { t: token, i: r.i });
+    if (data.ok) {
+      toast("✅ " + data.message);
+      tg.HapticFeedback && tg.HapticFeedback.notificationOccurred("success");
+      setTimeout(() => tg.close(), 1400);
+      btn.textContent = "✓";
+    } else { toast("❌ " + (data.message || "Failed")); btn.disabled = false; btn.textContent = "Add"; }
+  } catch (e) { toast("❌ " + e.message); btn.disabled = false; btn.textContent = "Add"; }
+}
+
+// ---- library tab
+const lib = { loaded: false, items: [], view: [], shown: 0, cat: "All" };
+const LCHUNK = 25;
+async function loadLibrary() {
+  $("lmsg").innerHTML = ""; $("lmsg").append(el("span", "spin"), "Loading your library…"); $("llist").innerHTML = "";
+  try {
+    const d = await api("/api/library");
+    lib.items = d.items; lib.loaded = true; lib.provider = d.provider;
+    $("lcats").innerHTML = "";
+    for (const c of d.categories) $("lcats").appendChild(pill((ICON[c] || "") + " " + c, c === lib.cat, () => { lib.cat = c; loadLibraryChips(d.categories); libApply(); }));
+    libApply();
+  } catch (e) { $("lmsg").textContent = "⚠️ " + e.message; const b = el("button", "go", "Retry"); b.style.cssText = "padding:8px 16px;margin-top:10px"; b.onclick = loadLibrary; $("lmsg").append(el("br"), b); }
+}
+function loadLibraryChips(cats) {
+  $("lcats").innerHTML = "";
+  for (const c of cats) $("lcats").appendChild(pill((ICON[c] || "") + " " + c, c === lib.cat, () => { lib.cat = c; loadLibraryChips(cats); libApply(); }));
+}
+function libApply() {
+  const words = $("lq").value.toLowerCase().split(/\s+/).filter(Boolean), dupOnly = $("ldup").value === "1", sort = $("lsort").value;
+  lib.view = lib.items.filter(i => (lib.cat === "All" || i.cat === lib.cat) && (!dupOnly || i.dupn) &&
+    words.every(w => (i.name + " " + i.main.join(" ")).toLowerCase().includes(w)));
+  const by = { new: (a, b) => b.created.localeCompare(a.created), old: (a, b) => a.created.localeCompare(b.created),
+               name: (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }), size: (a, b) => b.size - a.size }[sort];
+  lib.view.sort(by); lib.shown = 0; $("llist").innerHTML = "";
+  $("lcount").textContent = lib.view.length + " of " + lib.items.length + " in " + (lib.provider || "your debrid");
+  $("lmsg").textContent = lib.view.length ? "" : (lib.items.length ? "Nothing matches these filters." : "Your library is empty. Add something from the Results tab.");
+  libMore();
+}
+function libMore() {
+  for (const i of lib.view.slice(lib.shown, lib.shown + LCHUNK)) $("llist").appendChild(libRow(i));
+  lib.shown = Math.min(lib.view.length, lib.shown + LCHUNK);
+}
+const STATUS = { ready: "✅ Ready", downloading: "⬇️ Downloading", queued: "🕓 Queued", error: "❌ Failed", select: "📂 Waiting" };
+function libRow(i) {
+  const row = el("div", "row"), main = el("div", "main"), info = el("div", "info");
+  info.appendChild(el("div", "title", i.name));
+  const meta = el("div", "meta");
+  meta.appendChild(el("span", "", (ICON[i.cat] || "") + " " + i.cat));
+  meta.appendChild(el("span", "", human(i.size)));
+  meta.appendChild(el("span", "", STATUS[i.status] || i.status));
+  meta.appendChild(el("span", "", "📅 " + (i.created ? i.created.slice(0, 10) : "?")));
+  if (i.files > 1) meta.appendChild(el("span", "", "📂 " + i.files));
+  if (i.owner) meta.appendChild(el("span", "", "👤 " + i.owner));  // admins only: who added it
+  if (i.dupn) { const d = el("span", "dup", "♊ " + i.dupn + " similar"); d.title = i.dups.join(" | "); meta.appendChild(d); }
+  info.appendChild(meta);
+  if (i.main.length) info.appendChild(el("div", "meta", "🎯 " + i.main.slice(0, 2).join(", ")));
+  if (i.dupn) info.appendChild(el("div", "meta dup", "Also: " + i.dups.map(n => n.length > 45 ? n.slice(0, 44) + "…" : n).join(" · ")));
+  const btn = el("button", "add", "Open"); btn.onclick = () => libOpen(i, btn);
+  main.append(info, btn); row.appendChild(main); return row;
+}
+async function libOpen(i, btn) {
+  btn.disabled = true; btn.textContent = "…";
+  try {
+    const r = await api("/api/library/open", { id: i.id });
+    toast((r.ok ? "✅ " : "❌ ") + r.message);
+    if (r.ok) setTimeout(() => tg.close(), 1200);
+  } catch (e) { toast("❌ " + e.message); }
+  btn.disabled = false; btn.textContent = "Open";
+}
+$("lq").oninput = libApply; $("lsort").onchange = libApply; $("ldup").onchange = libApply;
+$("lsync").onclick = () => { lib.loaded = false; loadLibrary(); };
+new IntersectionObserver(es => { if (es[0].isIntersecting && lib.shown < lib.view.length) libMore(); }).observe($("lsent"));
+
+// ---- queue tab
+let qTimer = null;
+const fmtSpeed = n => n ? human(n) + "/s" : "";
+const fmtEta = s => !s ? "" : s < 90 ? s + "s" : s < 5400 ? Math.round(s / 60) + "m" : Math.floor(s / 3600) + "h " + String(Math.round((s % 3600) / 60)).padStart(2, "0") + "m";
+function showTab(t) {
+  $("resultsView").hidden = t !== "results"; $("queueView").hidden = t !== "queue"; $("libView").hidden = t !== "library";
+  if (t === "library" && !lib.loaded) loadLibrary();
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  clearInterval(qTimer);
+  if (t === "queue") { loadQueue(); qTimer = setInterval(loadQueue, 5000); }
+}
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
+async function loadQueue() {
+  try { renderQueue(await api("/api/queue")); }
+  catch (e) { $("qbody").innerHTML = ""; $("qbody").appendChild(el("div", "", "⚠️ " + e.message)).id = "qmsg"; }
+}
+function renderQueue(q) {
+  const body = $("qbody"); body.innerHTML = "";
+  const titles = { active: "⬇️ Active", queued: "🕓 Queued", failed: "❌ Failed", done: "✅ Completed" };
+  let any = false;
+  for (const g of ["active", "queued", "failed", "done"]) {
+    const items = q.groups[g]; if (!items.length) continue; any = true;
+    body.appendChild(el("div", "qh", titles[g] + " (" + q.counts[g] + ")"));
+    for (const it of items) body.appendChild(qItem(it, g));
+    if (g === "done") { const c = el("button", "clear", "🧹 Clear completed"); c.onclick = () => qAct("clear", ""); body.appendChild(c); }
+  }
+  if (!any) { const m = el("div", "", "Nothing in the queue yet. Add a torrent from the Results tab."); m.id = "qmsg"; body.appendChild(m); }
+  if (q.cleared) body.appendChild(el("div", "bar", "🧹 " + q.cleared + " cleared from this view (still on " + q.provider + ")"));
+}
+function qItem(it, g) {
+  const box = el("div", "qi"); box.appendChild(el("div", "qn", it.name));
+  if (it.owner) box.appendChild(el("div", "meta", "👤 " + it.owner));  // admins only: who added it
+  if (g === "active" || g === "queued") {
+    const bar = el("div", "pbar" + (it.stalled ? " bad" : "")), fill = el("i"); fill.style.width = Math.min(100, it.progress) + "%"; bar.appendChild(fill); box.appendChild(bar);
+    const bits = [it.progress.toFixed(0) + "%"];
+    if (it.stalled) bits.push("⚠️ stalled (no seeds)"); else { if (it.speed) bits.push(fmtSpeed(it.speed)); if (it.eta) bits.push("ETA " + fmtEta(it.eta)); if (g === "queued") bits.push(it.detail || "queued"); }
+    box.appendChild(el("div", "meta", bits.join(" · ")));
+  } else if (g === "failed") box.appendChild(el("div", "meta", "⚠️ " + (it.detail || "failed")));
+  else box.appendChild(el("div", "meta", it.size ? human(it.size) : ""));
+  const acts = el("div", "qa");
+  if (g === "active" || g === "queued") acts.appendChild(qBtn("✖ Cancel", () => confirmAct(it.owner ? "Cancel and remove this download for " + it.owner + "?" : "Cancel and remove this download from your debrid?", () => qAct("cancel", it.id))));
+  if (g === "failed" || it.stalled) acts.appendChild(qBtn("♻️ Retry", () => qAct("retry", it.id)));
+  if (acts.children.length) box.appendChild(acts);
+  return box;
+}
+const qBtn = (text, fn) => { const b = el("button", "", text); b.onclick = fn; return b; };
+function confirmAct(text, fn) { if (tg.showConfirm) tg.showConfirm(text, ok => ok && fn()); else if (confirm(text)) fn(); }
+async function qAct(action, id) {
+  try { const r = await api("/api/queue/act", { action, id }); toast((r.ok ? "✅ " : "❌ ") + r.message); loadQueue(); }
+  catch (e) { toast("❌ " + e.message); }
+}
+
+$("form").onsubmit = e => { e.preventDefault(); const q = $("q").value.trim(); if (q) search(q, data ? data.category : "All"); };
+for (const id of ["quality", "fmt", "size", "sort", "cachedf", "group"]) $(id).onchange = apply;
+new IntersectionObserver(es => { if (es[0].isIntersecting && rendered < blocks.length) more(); }).observe($("sentinel"));
+api("/api/results?t=" + encodeURIComponent(token)).then(load).catch(e => fail(e.message, () => location.reload()));
+</script>
+</body>
+</html>

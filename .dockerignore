@@ -1,0 +1,16 @@
+# secrets and local state: passed via --env-file and volumes, not inside the image
+.env
+*.session
+*.session-journal
+downloads/
+
+.git
+.gitignore
+__pycache__/
+*.pyc
+.venv/
+
+# uBlock downloads itself on first start; fc-guard is copied
+extensions/ublock/
+extensions/ublock.zip
+README.md

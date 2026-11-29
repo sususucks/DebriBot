@@ -1,0 +1,100 @@
+# ---------------------------------------------------------------
+# Secrets and credentials (NEVER commit these)
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials*.json
+*token*.json
+.filecrypt-cookies.json
+
+# ---------------------------------------------------------------
+# Telegram sessions (contain login state)
+# ---------------------------------------------------------------
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+
+# ---------------------------------------------------------------
+# Runtime data: databases, user data, state, logs
+# ---------------------------------------------------------------
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+state.json
+*.log
+logs/
+
+# ---------------------------------------------------------------
+# Downloads and temporary files
+# ---------------------------------------------------------------
+downloads/
+tmp/
+temp/
+*.tmp
+*.part
+*.torrent
+
+# ---------------------------------------------------------------
+# Browser profiles / downloaded browser extensions
+# ---------------------------------------------------------------
+.browser-profile/
+.browser-profile-*/
+extensions/ublock/
+extensions/ublock_tmp/
+extensions/ublock.zip
+
+# ---------------------------------------------------------------
+# Third-party binaries (install separately, see README)
+# ---------------------------------------------------------------
+tools/
+*.exe
+
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------
+# Virtual environments
+# ---------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+
+# ---------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------------------------------------------------------------
+# Claude Code local settings
+# ---------------------------------------------------------------
+.claude/settings.local.json

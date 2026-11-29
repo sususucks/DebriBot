@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Filecrypt Guard",
+  "version": "1.0.0",
+  "description": "Closes popups and ad tabs that try to pull you away from filecrypt.",
+  "permissions": ["tabs", "webNavigation"],
+  "host_permissions": ["*://*/*"],
+  "background": {
+    "service_worker": "bg.js"
+  }
+}
