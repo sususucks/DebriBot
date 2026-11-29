@@ -64,6 +64,33 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_searches_user ON searches(user_id, ts);
     """,
+    # v2: Telegram groups as the main interface. Group access (users.status) and private-chat access
+    # are separate; groups must be authorized; profiles let the admin resolve @usernames.
+    """
+    ALTER TABLE users ADD COLUMN request_chat INTEGER;
+    CREATE TABLE private_access (
+        user_id INTEGER PRIMARY KEY,
+        granted_by INTEGER,
+        granted_at INTEGER NOT NULL
+    );
+    CREATE TABLE groups (
+        chat_id INTEGER PRIMARY KEY,
+        title TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',     -- pending | approved | removed
+        source TEXT NOT NULL DEFAULT 'seen',        -- config | admin | seen
+        added_by INTEGER,
+        first_seen INTEGER NOT NULL,
+        decided_at INTEGER,
+        decided_by INTEGER
+    );
+    CREATE TABLE profiles (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        name TEXT,
+        seen_at INTEGER NOT NULL
+    );
+    CREATE INDEX idx_profiles_username ON profiles(username COLLATE NOCASE);
+    """,
 ]
 
 LIMIT_COLUMNS = {
@@ -89,15 +116,26 @@ _conn: sqlite3.Connection | None = None
 _cfg = {
     "admins": frozenset(),
     "allowed": frozenset(),
+    "private": frozenset(),   # PRIVATE_USER_IDS: allowed in a private chat (besides the admins)
+    "groups": frozenset(),    # GROUP_ALLOWED_CHATS: groups authorized from the .env
+    "private_open": False,    # PRIVATE_OPEN: starting value of the "everybody may use private chats" switch
     "defaults": {"active": 3, "daily": 20, "size": 0, "search": 10},
 }
 _seen_cache: dict[int, float] = {}
+_profile_cache: dict[int, tuple] = {}
 
 
 # ---------------------------------------------------------------- setup / migrations
 
-def configure(path: str, admins=(), allowed=(), defaults: dict | None = None) -> None:
-    """Open (and migrate) the database. Call once at startup, before any other function."""
+def configure(path: str, admins=(), allowed=(), defaults: dict | None = None,
+              private=(), groups=(), private_open: bool = False) -> None:
+    """Open (and migrate) the database. Call once at startup, before any other function.
+
+    admins / allowed: user ids from the .env (admins also always have private-chat access).
+    private: user ids from the .env who may use the bot in a private chat.
+    groups: chat ids from the .env that are authorized groups.
+    private_open: start value of the "anybody may use the bot in a private chat" switch (an admin's
+    /openprivate choice, stored in the database, overrides it)."""
     global _conn
     with _lock:
         if _conn is not None:
@@ -110,8 +148,12 @@ def configure(path: str, admins=(), allowed=(), defaults: dict | None = None) ->
         _conn.execute("PRAGMA foreign_keys=ON")
         _cfg["admins"] = frozenset(admins)
         _cfg["allowed"] = frozenset(allowed)
+        _cfg["private"] = frozenset(private)
+        _cfg["groups"] = frozenset(groups)
+        _cfg["private_open"] = bool(private_open)
         _cfg["defaults"] = {**_cfg["defaults"], **(defaults or {})}
         _seen_cache.clear()
+        _profile_cache.clear()
         _migrate()
         for uid in _cfg["admins"] | _cfg["allowed"]:
             _ensure(uid, source="config", role="admin" if uid in _cfg["admins"] else "user")
@@ -204,30 +246,54 @@ def _ensure(uid: int, *, source: str, role: str = "user", username: str | None =
 def has_admin() -> bool:
     if _cfg["admins"]:
         return True
-    return _db().execute("SELECT 1 FROM users WHERE role='admin' AND status='approved'").fetchone() is not None
+    with _lock:
+        return _db().execute("SELECT 1 FROM users WHERE role='admin' AND status='approved'").fetchone() is not None
 
 
 def get_user(uid: int) -> dict | None:
-    row = _db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    with _lock:
+        row = _db().execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
     return dict(row) if row else None
 
 
+# The readers below take the lock too: the auth filter runs in worker threads (several updates at
+# once, e.g. many members of a group), and they all share one SQLite connection.
 def is_admin(uid: int) -> bool:
     if uid in _cfg["admins"]:
         return True
-    row = _db().execute("SELECT role, status FROM users WHERE id=?", (uid,)).fetchone()
+    with _lock:
+        row = _db().execute("SELECT role, status FROM users WHERE id=?", (uid,)).fetchone()
     return bool(row and row["role"] == "admin" and row["status"] == "approved")
 
 
 def is_authorized(uid: int) -> bool:
     if uid in _cfg["admins"] or uid in _cfg["allowed"]:  # ALLOWED_USER_IDS keeps working as before
         return True
-    row = _db().execute("SELECT status FROM users WHERE id=?", (uid,)).fetchone()
+    with _lock:
+        row = _db().execute("SELECT status FROM users WHERE id=?", (uid,)).fetchone()
     return bool(row and row["status"] == "approved")
 
 
+def authorize_member(uid: int, username: str | None = None, name: str | None = None) -> bool:
+    """authorize() for a group: only people who are ALREADY authorized count, and the 'first writer
+    becomes admin' bootstrap is never triggered by someone in a group chat."""
+    with _lock:
+        note_profile(uid, username, name)
+        return is_authorized(uid) and authorize(uid, username, name)
+
+
+def authorize_private(uid: int, username: str | None = None, name: str | None = None) -> bool:
+    """The auth check for a PRIVATE chat: only admins and people the admin explicitly granted private
+    access (/addprivate, PRIVATE_USER_IDS). Being approved in the group is not enough. Does the
+    first-run admin bootstrap, so a brand-new install can still be set up from a private chat."""
+    with _lock:
+        authorize(uid, username, name)  # bootstrap + profile; its answer is the GROUP access
+        note_profile(uid, username, name)
+        return private_allowed(uid)
+
+
 def authorize(uid: int, username: str | None = None, name: str | None = None) -> bool:
-    """The auth check used by every handler. Also records the user's profile / last activity and
+    """The group-access check (status 'approved'). Also records the user's profile / last activity and
     does the one-time bootstrap (a brand-new install with no admin: the first user becomes admin)."""
     with _lock:
         if not has_admin() and not _cfg["allowed"]:
@@ -235,6 +301,7 @@ def authorize(uid: int, username: str | None = None, name: str | None = None) ->
             log.warning("No admin configured: user %s (first to write) is now admin. "
                         "Set ADMIN_USER_IDS in .env.", uid)
         ok = is_authorized(uid)
+        note_profile(uid, username, name)
         now = time.time()
         if now - _seen_cache.get(uid, 0) > 60:
             _seen_cache[uid] = now
@@ -261,16 +328,18 @@ def primary_admin() -> int | None:
     return ids[0] if ids else None
 
 
-def request_access(uid: int, username: str | None, name: str | None) -> str:
-    """-> 'created' | 'pending' | 'approved' | 'cooldown'. Never creates a duplicate request."""
+def request_access(uid: int, username: str | None, name: str | None, chat_id: int | None = None) -> str:
+    """-> 'created' | 'pending' | 'approved' | 'cooldown'. Never creates a duplicate request.
+    `chat_id` is the group the request was made in (the decision is announced there)."""
     with _lock:
         now = int(time.time())
+        note_profile(uid, username, name, force=True)
         row = _db().execute("SELECT status, decided_at FROM users WHERE id=?", (uid,)).fetchone()
         if row is None:
             _db().execute(
-                "INSERT INTO users(id, username, name, status, source, created_at, requested_at) "
-                "VALUES(?,?,?, 'pending', 'request', ?, ?)",
-                (uid, username, name, now, now),
+                "INSERT INTO users(id, username, name, status, source, created_at, requested_at, request_chat) "
+                "VALUES(?,?,?, 'pending', 'request', ?, ?, ?)",
+                (uid, username, name, now, now, chat_id),
             )
             return "created"
         if is_authorized(uid):
@@ -283,7 +352,7 @@ def request_access(uid: int, username: str | None, name: str | None) -> str:
             return "cooldown"
         _db().execute(
             "UPDATE users SET status='pending', requested_at=?, username=COALESCE(?, username), "
-            "name=COALESCE(?, name) WHERE id=?", (now, username, name, uid))
+            "name=COALESCE(?, name), request_chat=? WHERE id=?", (now, username, name, chat_id, uid))
         return "created"
 
 
@@ -354,12 +423,208 @@ def pending_requests() -> list[dict]:
 
 
 def display_name(uid: int) -> str:
-    row = get_user(uid)
+    row, prof = get_user(uid) or {}, get_profile(uid) or {}
+    username = row.get("username") or prof.get("username")
+    if username:
+        return "@" + username
+    return (row.get("name") or prof.get("name") or str(uid))[:30]
+
+
+# ---------------------------------------------------------------- profiles (username -> id)
+
+def norm_username(raw: str | None) -> str | None:
+    """'@Name' -> 'Name' (None when it is not a plausible Telegram username)."""
+    name = (raw or "").strip().lstrip("@")
+    if 5 <= len(name) <= 32 and name[0].isalpha() and name.replace("_", "").isalnum() and name.isascii():
+        return name
+    return None
+
+
+def note_profile(uid: int, username: str | None, name: str | None, force: bool = False) -> None:
+    """Remember the latest @username / name Telegram told us for `uid`.
+
+    The user id is the identity; a username is only a pointer that can move. When Telegram shows us
+    `@x` for this id, any OTHER record still holding `@x` is stale, so it is cleared: a later
+    "/removeuser @x" can then never hit the previous owner of that name."""
+    username = (username or "").lstrip("@") or None
+    name = (name or "").strip() or None
+    cached = _profile_cache.get(uid)
+    now = time.time()
+    if not force and cached and cached[0] == (username, name) and now - cached[1] < 300:
+        return
+    with _lock:
+        _profile_cache[uid] = ((username, name), now)
+        if len(_profile_cache) > 5000:
+            _profile_cache.clear()
+        db = _db()
+        if username:
+            db.execute("UPDATE profiles SET username=NULL WHERE username=? COLLATE NOCASE AND user_id<>?",
+                       (username, uid))
+            db.execute("UPDATE users SET username=NULL WHERE username=? COLLATE NOCASE AND id<>?",
+                       (username, uid))
+        db.execute(
+            "INSERT INTO profiles(user_id, username, name, seen_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, "
+            "name=COALESCE(excluded.name, profiles.name), seen_at=excluded.seen_at",
+            (uid, username, name, int(now)),
+        )
+
+
+def get_profile(uid: int) -> dict | None:
+    with _lock:
+        row = _db().execute("SELECT * FROM profiles WHERE user_id=?", (uid,)).fetchone()
     if not row:
-        return str(uid)
-    if row.get("username"):
-        return "@" + row["username"]
-    return (row.get("name") or str(uid))[:30]
+        return None
+    return {"id": row["user_id"], "username": row["username"], "name": row["name"], "seen_at": row["seen_at"]}
+
+
+def find_by_username(username: str) -> list[dict]:
+    """Every user we last saw with this @username (normally 0 or 1; note_profile keeps it unique)."""
+    name = (username or "").lstrip("@")
+    with _lock:
+        rows = _db().execute("SELECT * FROM profiles WHERE username=? COLLATE NOCASE", (name,)).fetchall()
+    return [{"id": r["user_id"], "username": r["username"], "name": r["name"], "seen_at": r["seen_at"]}
+            for r in rows]
+
+
+# ---------------------------------------------------------------- private-chat access
+
+def private_allowed(uid: int) -> bool:
+    """May this person use the bot in a PRIVATE chat? Admins always; everybody else only when an admin
+    granted it (/addprivate), the .env lists them (PRIVATE_USER_IDS) or private chats are open to
+    everybody (/openprivate on). Independent from group access."""
+    return private_open() or _private_granted(uid)
+
+
+def _private_granted(uid: int) -> bool:
+    """Admin, .env list or an explicit /addprivate grant (ignores the open-to-everybody switch)."""
+    if uid in _cfg["private"] or is_admin(uid):
+        return True
+    with _lock:
+        return _db().execute("SELECT 1 FROM private_access WHERE user_id=?", (uid,)).fetchone() is not None
+
+
+def private_open() -> bool:
+    """Is the bot open to everybody in a private chat? An admin's choice (/openprivate) wins over the
+    PRIVATE_OPEN default from the .env."""
+    with _lock:
+        value = _meta_get("private_open")
+    return _cfg["private_open"] if value is None else value == "1"
+
+
+def set_private_open(on: bool) -> bool:
+    """Turn the open-to-everybody switch on/off. -> False when it already had that value."""
+    with _lock:
+        if private_open() == on:
+            return False
+        _meta_set("private_open", "1" if on else "0")
+        return True
+
+
+def may_use(uid: int) -> bool:
+    """Group access OR private access: the Mini App (opened from a group or from a private chat)
+    only needs the person to be allowed somewhere. Re-checked on every Mini App request."""
+    return is_authorized(uid) or private_allowed(uid)
+
+
+def grant_private(uid: int, by: int) -> str:
+    """-> 'granted' | 'already'."""
+    with _lock:
+        if _private_granted(uid):
+            return "already"
+        _db().execute("INSERT OR REPLACE INTO private_access(user_id, granted_by, granted_at) VALUES(?,?,?)",
+                      (uid, by, int(time.time())))
+        return "granted"
+
+
+def revoke_private(uid: int, by: int) -> str:
+    """-> 'revoked' | 'unknown' (had none) | 'config' (listed in .env) | 'admin' (admins always have it)."""
+    with _lock:
+        if uid in _cfg["private"]:
+            return "config"
+        if is_admin(uid):
+            return "admin"
+        cur = _db().execute("DELETE FROM private_access WHERE user_id=?", (uid,))
+        return "revoked" if cur.rowcount else "unknown"
+
+
+def private_users() -> list[int]:
+    with _lock:
+        rows = _db().execute("SELECT user_id FROM private_access ORDER BY granted_at").fetchall()
+    return sorted({r["user_id"] for r in rows} | set(_cfg["private"]))
+
+
+# ---------------------------------------------------------------- authorized groups
+
+def group_authorized(chat_id: int) -> bool:
+    """Is this Telegram group allowed to use the bot? Only groups the admin approved (or the .env
+    lists). Checked on every update, so /removegroup takes effect immediately."""
+    if chat_id in _cfg["groups"]:
+        return True
+    with _lock:
+        row = _db().execute("SELECT status FROM groups WHERE chat_id=?", (chat_id,)).fetchone()
+    return bool(row and row["status"] == "approved")
+
+
+def note_group(chat_id: int, title: str | None = None, added_by: int | None = None) -> bool:
+    """Record that the bot is in a group (unauthorized until an admin approves it).
+    Returns True the first time (or after a removal), i.e. when the admin should be told."""
+    with _lock:
+        row = _db().execute("SELECT status FROM groups WHERE chat_id=?", (chat_id,)).fetchone()
+        now = int(time.time())
+        if row is None:
+            _db().execute("INSERT INTO groups(chat_id, title, status, source, added_by, first_seen) "
+                          "VALUES(?,?, 'pending', 'seen', ?, ?)", (chat_id, title, added_by, now))
+            return True
+        if title:
+            _db().execute("UPDATE groups SET title=? WHERE chat_id=?", (title, chat_id))
+        if row["status"] == "removed":  # re-added after a /removegroup: ask the admin again
+            _db().execute("UPDATE groups SET status='pending', added_by=? WHERE chat_id=?", (added_by, chat_id))
+            return True
+        return False
+
+
+def authorize_group(chat_id: int, by: int, title: str | None = None) -> str:
+    """-> 'approved' | 'already'."""
+    with _lock:
+        if group_authorized(chat_id):
+            if title:
+                _db().execute("UPDATE groups SET title=? WHERE chat_id=?", (title, chat_id))
+            return "already"
+        now = int(time.time())
+        if _db().execute("SELECT 1 FROM groups WHERE chat_id=?", (chat_id,)).fetchone():
+            _db().execute("UPDATE groups SET status='approved', source='admin', decided_at=?, decided_by=?, "
+                          "title=COALESCE(?, title) WHERE chat_id=?", (now, by, title, chat_id))
+        else:
+            _db().execute("INSERT INTO groups(chat_id, title, status, source, first_seen, decided_at, decided_by) "
+                          "VALUES(?,?, 'approved', 'admin', ?, ?, ?)", (chat_id, title, now, now, by))
+        return "approved"
+
+
+def revoke_group(chat_id: int, by: int) -> str:
+    """-> 'removed' | 'unknown' (not authorized) | 'config' (listed in GROUP_ALLOWED_CHATS)."""
+    with _lock:
+        if chat_id in _cfg["groups"]:
+            return "config"
+        row = _db().execute("SELECT status FROM groups WHERE chat_id=?", (chat_id,)).fetchone()
+        if not row or row["status"] != "approved":
+            return "unknown"
+        _db().execute("UPDATE groups SET status='removed', decided_at=?, decided_by=? WHERE chat_id=?",
+                      (int(time.time()), by, chat_id))
+        return "removed"
+
+
+def list_groups() -> list[dict]:
+    with _lock:
+        rows = [dict(r) for r in _db().execute("SELECT * FROM groups ORDER BY first_seen")]
+    known = {r["chat_id"] for r in rows}
+    for chat_id in sorted(_cfg["groups"] - known):
+        rows.append({"chat_id": chat_id, "title": None, "status": "approved", "source": "config",
+                     "added_by": None, "first_seen": 0, "decided_at": None, "decided_by": None})
+    for r in rows:
+        if r["chat_id"] in _cfg["groups"]:
+            r["status"], r["source"] = "approved", "config"
+    return rows
 
 
 # ---------------------------------------------------------------- limits

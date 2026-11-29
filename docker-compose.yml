@@ -1,0 +1,92 @@
+﻿# Runs the bot exactly as it runs on Windows: same .env, same data/, same Telegram session.
+# Only the host-specific values are overridden below (nothing in .env is edited).
+# Build:  docker build -t debrid-bot-base . ; docker compose up -d --build
+services:
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Kolkata
+    volumes:
+      # same config folder the standalone prowlarr stack used (keeps indexers + API key)
+      - ../prowlarr/prowlarr:/config
+    ports:
+      - "127.0.0.1:9696:9696"
+    restart: unless-stopped
+
+  debridbot:
+    build:
+      context: .
+      dockerfile: Dockerfile.compose
+    image: debrid-bot
+    container_name: debridbot
+    restart: unless-stopped
+    depends_on:
+      - prowlarr
+    # keep the Telegram session in a mounted folder (SQLite needs to create its journal beside it)
+    command: sh -c "ln -sf /session/debrid_bot.session /app/debrid_bot.session && exec python main.py"
+    env_file: .env
+    environment:
+      # Windows-only / host-only values from .env, remapped for the container
+      CLOUDFLARED_PATH: cloudflared
+      PROWLARR_URL: http://prowlarr:9696
+      TORZNAB_URL: ""
+      PYTHONUNBUFFERED: "1"
+      # Telegram groups (see README "Telegram groups"). Compose reads these from .env / the shell;
+      # the defaults apply when they are not set. GROUP_ALLOWED_CHATS empty = no group is
+      # pre-authorized (the admin approves groups in Telegram with /approvegroup).
+      GROUP_SUPPORT: ${GROUP_SUPPORT:-true}
+      GROUP_NATURAL_SEARCH: ${GROUP_NATURAL_SEARCH:-true}
+      GROUP_ALLOWED_CHATS: ${GROUP_ALLOWED_CHATS:-}
+      GROUP_LEAVE_AFTER: ${GROUP_LEAVE_AFTER:-600}
+      PRIVATE_USER_IDS: ${PRIVATE_USER_IDS:-}
+      PRIVATE_OPEN: ${PRIVATE_OPEN:-false}
+      # Mini App: listen on the compose network so the cloudflared service can reach it
+      # (the port is NOT published on the host). Set WEBAPP_URL / WEBAPP_DIRECT_LINK in .env.
+      WEBAPP_HOST: 0.0.0.0
+      WEBAPP_PORT: "8850"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8845:8845"
+    volumes:
+      - ./data:/app/data
+      - ./downloads:/app/downloads
+      - ./session:/session
+
+  # Public https address for the /search Mini App (named Cloudflare Tunnel, stable hostname).
+  # Needs CLOUDFLARE_TUNNEL_TOKEN in .env; start with:  docker compose --profile tunnel up -d
+  # In the Cloudflare dashboard the tunnel's public hostname must point to  http://debridbot:8850
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: debridbot-tunnel
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - debridbot
+
+
+
+  # Tailscale Funnel: free, permanent https address (https://debridbot.<tailnet>.ts.net), no warning page.
+  # Needs TS_AUTHKEY in .env (and Funnel + HTTPS enabled in the Tailscale admin console);
+  # start with:  docker compose --profile tailscale up -d
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: debridbot-tailscale
+    profiles: ["tailscale"]
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: debridbot
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - ./tailscale-state:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/serve.json:ro
+    depends_on:
+      - debridbot

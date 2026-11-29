@@ -112,7 +112,9 @@
 <script>
 const tg = window.Telegram.WebApp;
 tg.ready(); tg.expand();
-const token = new URLSearchParams(location.search).get("t") || "";
+// opened by a web_app button: ?t=<token>; opened by a Direct Link (groups): start_param
+const token = new URLSearchParams(location.search).get("t")
+  || (tg.initDataUnsafe && tg.initDataUnsafe.start_param) || "";
 const headers = { "Authorization": "tma " + tg.initData, "Content-Type": "application/json" };
 const $ = id => document.getElementById(id);
 const GB = 1024 ** 3, CHUNK = 20;
@@ -147,11 +149,19 @@ async function api(path, body) {
 }
 function setBusy(on, text) {
   busy = on;
-  if (on) { $("list").innerHTML = ""; $("count").textContent = ""; $("msg").innerHTML = ""; $("msg").append(el("span", "spin"), text || "Searching…"); }
+  if (on) { blocks = []; rendered = 0; $("list").innerHTML = ""; $("count").textContent = ""; $("msg").innerHTML = ""; $("msg").append(el("span", "spin"), text || "Searching…"); }
 }
+function renderCats(active) {
+  $("cats").innerHTML = "";
+  for (const c of data.categories) $("cats").appendChild(pill((ICON[c] || "") + " " + c, c === active, () => search(data.query, c)));
+}
+const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 30)));
 async function search(q, c) {
   if (busy) return;
-  setBusy(true, "Searching " + (c && c !== "All" ? c + " " : "") + "indexers…");
+  c = c || "All";
+  setBusy(true, "Loading " + (c !== "All" ? c + " " : "") + "results…");
+  if (data) renderCats(c);  // the chip reacts instantly
+  await nextFrame();        // let the spinner paint before the request / heavy rendering starts
   try { load(await api("/api/search", { t: token, q, c })); }
   catch (e) { fail(e.message, () => search(q, c)); }
   busy = false;

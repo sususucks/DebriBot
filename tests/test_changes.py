@@ -109,7 +109,7 @@ check("label reads Off", [t for k, t in settings.rows(5) if k == "group_versions
 settings.cycle(5, "group_versions")
 check("toggle on", settings.get(5, "group_versions") is True and [t for k, t in settings.rows(5) if k == "group_versions"][0].endswith("On"))
 check("per user: another user still off", settings.get(6, "group_versions") is False)
-users.configure(":memory:", admins=[1], allowed=[5, 6])
+users.configure(":memory:", admins=[1], allowed=[5, 6], private=[5, 6])
 
 
 class Sess:

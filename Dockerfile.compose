@@ -1,0 +1,5 @@
+# Thin layer over the project's own Dockerfile (image "debrid-bot-base"):
+# adds the Linux cloudflared binary so WEBAPP_TUNNEL=true keeps working.
+FROM debrid-bot-base
+ADD https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 /usr/local/bin/cloudflared
+RUN chmod +x /usr/local/bin/cloudflared

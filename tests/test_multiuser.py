@@ -523,8 +523,17 @@ ok, msg = run(main.webapp_queue_action(BOB, "cancel", ia))
 check("webapp_queue_action cannot cancel others'", ok is False and ia in box.items)
 ok, msg = run(main.webapp_queue_action(ALICE, "cancel", ia))
 check("webapp_queue_action cancels own", ok is True and ia not in box.items)
-check("_auth rejects an unknown user", not main._auth(None, None, type("U", (), {"from_user": type("F", (), {"id": EVE, "username": None, "first_name": "E"})()})()))
-check("_auth accepts an approved user", main._auth(None, None, type("U", (), {"from_user": type("F", (), {"id": ALICE, "username": "a", "first_name": "A"})()})()))
+PRIV = type("C", (), {"id": 1, "type": "private"})()
+GRP = type("C", (), {"id": -100, "type": "supergroup"})()
+_upd = lambda uid, chat: type("U", (), {"from_user": type("F", (), {"id": uid, "username": "u", "first_name": "N", "is_bot": False})(), "chat": chat})()  # noqa: E731
+check("_auth rejects an unknown user", not main._auth(None, None, _upd(EVE, PRIV)))
+check("_auth: approved for the GROUP is not enough for a private chat", not main._auth(None, None, _upd(ALICE, PRIV)))
+users.grant_private(ALICE, ADMIN)
+check("_auth accepts a user the admin granted private access", main._auth(None, None, _upd(ALICE, PRIV)))
+users.authorize_group(-100, ADMIN)
+check("_auth accepts an approved member in an authorized group", main._auth(None, None, _upd(ALICE, GRP)))
+users.revoke_group(-100, ADMIN)
+check("_auth refuses the same member once the group is revoked", not main._auth(None, None, _upd(ALICE, GRP)))
 check("_auth rejects updates without a user", not main._auth(None, None, type("U", (), {"from_user": None})()))
 check("link tokens remember their owner", (lambda t: main.pending_owner.get(t) == ALICE)(
     main.remember(UnrestrictedLink(url="u", filename="f", host="h"), main.provider_for(ALICE))))
@@ -533,7 +542,7 @@ check("run_search enforces the search limit", raises(
     users.LimitError))
 order = [h.callback.__name__ for h in main.app.dispatcher.groups[0]]
 check("gate + admin handlers run before the catch-all text handler", order.index("gate") < order.index("handle_text") and order.index("cmd_users") < order.index("handle_text") and order.index("cmd_stats") < order.index("handle_text"), str(order[:12]))
-check("all admin commands registered", all(n in order for n in ("cmd_users","cmd_adduser","cmd_removeuser","cmd_userinfo","cmd_stats","cmd_downloads","cmd_setlimit","cmd_usage","not_admin")))
+check("all admin commands registered", all(n in order for n in ("cmd_users","cmd_user","cmd_group","cmd_groups","cmd_userinfo","cmd_stats","cmd_downloads","cmd_setlimit","cmd_usage","not_admin")))
 
 # ------------------------------------------------------------------ 10. access-request flow & admin panels
 print("10. access requests and admin panels")
@@ -549,8 +558,11 @@ class FakeApp:
 
 
 class FakeMsg:
-    def __init__(self, text="orig"):
+    def __init__(self, text="orig", chat=None):
         self.text, self.edits, self.markups = text, [], []
+        # access is requested inside the (authorized) group
+        self.id = 77
+        self.chat = chat or type("C", (), {"id": -100, "type": "supergroup", "title": "Movie night"})()
 
     async def edit_text(self, text, **kw):
         self.edits.append(text)
@@ -562,7 +574,9 @@ class FakeMsg:
 class FakeQuery:
     def __init__(self, uid, data, username=None, name="N"):
         self.from_user = type("F", (), {"id": uid, "username": username, "first_name": name})()
-        self.data, self.message, self.answers = data, FakeMsg(), []
+        # access requests happen in the group; the admin panels only work in a private chat
+        private = type("C", (), {"id": uid, "type": "private", "title": None})()
+        self.data, self.message, self.answers = data, FakeMsg(chat=None if data.startswith("rq:") else private), []
 
     async def answer(self, text=None, show_alert=False):
         self.answers.append((text, show_alert))
@@ -584,6 +598,7 @@ OTHER_ADMIN = 1001
 users.configure(":memory:", admins=[ADMIN, OTHER_ADMIN], allowed=[],
                 defaults={"active": 2, "daily": 3, "size": 0, "search": 3})
 users.add_user(ALICE, ADMIN)
+users.authorize_group(-100, ADMIN, "Movie night")
 q = FakeQuery(EVE, "rq:req", "eve", "Eve")
 run(adminbot.handle_callback(None, q, "rq", "req"))
 check("request: user told it was sent", q.answers[0][0] == "Request sent.")
@@ -602,7 +617,8 @@ check("regular user cannot approve", q3.answers[0][0] == "Admins only." and not 
 q4 = FakeQuery(ADMIN, f"ra:ok:{EVE}")
 run(adminbot.handle_callback(None, q4, "ra", f"ok:{EVE}"))
 check("admin approval authorizes the user", users.is_authorized(EVE))
-check("approved user is notified", any(u == EVE and "approved" in t for u, t, _ in fake.sent))
+check("approved user is told IN THE GROUP they asked in, tagged by id",
+      any(u == -100 and "approved" in t and f"tg://user?id={EVE}" in t for u, t, _ in fake.sent))
 check("approval message edited", "Approved" in q4.message.edits[0])
 q5 = FakeQuery(OTHER_ADMIN, f"ra:no:{EVE}")
 run(adminbot.handle_callback(None, q5, "ra", f"no:{EVE}"))
@@ -612,7 +628,7 @@ FRANK = 6006
 run(adminbot.handle_callback(None, FakeQuery(FRANK, "rq:req", "frank"), "rq", "req"))
 run(adminbot.handle_callback(None, FakeQuery(ADMIN, f"ra:no:{FRANK}"), "ra", f"no:{FRANK}"))
 check("rejection keeps user out and notifies them",
-      not users.is_authorized(FRANK) and any(u == FRANK and "declined" in t for u, t, _ in fake.sent))
+      not users.is_authorized(FRANK) and any(u == -100 and "declined" in t and f"tg://user?id={FRANK}" in t for u, t, _ in fake.sent))
 text, markup = adminbot._gate_message(FRANK)
 check("rejected user sees a declined notice, no button", "declined" in text and markup is None)
 check("new user sees the Request access button",
@@ -663,7 +679,10 @@ def _datas(markup):
     return [b.callback_data for row in markup.inline_keyboard for b in row]
 check("menu for a user has no admin button", "adm:p" not in _datas(main.menu_keyboard(BOB)))
 check("menu for an admin has the admin button", "adm:p" in _datas(main.menu_keyboard(ADMIN)))
-check("menu has Help and Indexers", {"mn:help", "mn:indexers"} <= set(_datas(main.menu_keyboard(BOB))))
+check("menu has Help; Indexers only for admins", "mn:help" in _datas(main.menu_keyboard(BOB)) and "mn:indexers" not in _datas(main.menu_keyboard(BOB))
+      and "mn:indexers" in _datas(main.menu_keyboard(ADMIN)))
+check("settings: Indexer health only for admins", "mn:indexers" not in _datas(main.settings_view(BOB)[1]) and "mn:indexers" in _datas(main.settings_view(ADMIN)[1]))
+check("help text lists /indexers for admins only", "/indexers" not in main.build_help_text() and "/indexers" in main.build_help_text(admin=True))
 check("menu text shows the service", "FakeBox" in main.menu_text(ADMIN) and "admin" in main.menu_text(ADMIN))
 check("menu text for a user has no admin tag", "admin" not in main.menu_text(BOB))
 check("service picker has a Menu button", "mn:home" in _datas(main.service_keyboard(BOB)))

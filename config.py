@@ -49,7 +49,11 @@ class Config:
     # Mini App for /search: public https URL, or WEBAPP_TUNNEL=true for a Cloudflare quick tunnel
     webapp_url: str | None
     webapp_port: int
+    webapp_host: str  # bind address; 0.0.0.0 inside Docker so the cloudflared container can reach it
     webapp_tunnel: bool
+    # Direct Link Mini App ("botusername/appshortname", registered with @BotFather /newapp):
+    # lets groups open the Mini App through a URL button (web_app buttons only work in private chats)
+    webapp_direct_link: str | None
     cloudflared_path: str
     score_weights: dict
     state_file: str | None
@@ -63,11 +67,32 @@ class Config:
     limit_daily: int
     limit_size_gb: float
     limit_search_per_min: int
+    # Telegram groups: on by default; GROUP_ALLOWED_CHATS (chat ids) restricts where the bot answers
+    group_support: bool = True
+    group_natural_search: bool = True
+    group_allowed_chats: frozenset[int] = frozenset()  # groups authorized from the .env (others: /approvegroup)
+    # Seconds an unauthorized group may keep the bot before it leaves on its own (0 = leave at once).
+    group_leave_after: int = 600
+    # Users allowed in a PRIVATE chat besides the admins (everybody else uses the authorized groups).
+    private_users: frozenset[int] = frozenset()
+    private_open: bool = False
 
 
 def _env(name: str) -> str | None:
     value = os.getenv(name, "").strip()
     return value or None
+
+
+def _direct_link(value: str | None) -> str | None:
+    """Normalise WEBAPP_DIRECT_LINK to "botusername/appshortname" (accepts a full t.me link or @name/app)."""
+    if not value:
+        return None
+    value = value.strip().removeprefix("https://").removeprefix("http://").removeprefix("t.me/").lstrip("@")
+    value = value.split("?")[0].strip("/")
+    parts = value.split("/")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return value
 
 
 def _int_env(name: str, default: int) -> int:
@@ -82,6 +107,18 @@ def _float_env(name: str, default: float) -> float:
         return max(0.0, float(_env(name) or default))
     except ValueError:
         raise SystemExit(f"{name} must be a number (0 = unlimited)")
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    value = _env(name)
+    return default if value is None else value.lower() in ("1", "true", "yes", "on")
+
+
+def _chat_ids_env(name: str) -> frozenset[int]:
+    try:
+        return frozenset(int(x) for x in (_env(name) or "").replace(" ", "").split(",") if x)
+    except ValueError:
+        raise SystemExit(f"{name} must be a comma-separated list of numeric Telegram ids (e.g. -1001234567890)")
 
 
 def load_config() -> Config:
@@ -195,7 +232,9 @@ def load_config() -> Config:
         prowlarr_key=_env("PROWLARR_API_KEY"),
         webapp_url=(_env("WEBAPP_URL") or "").rstrip("/") or None,
         webapp_port=int(_env("WEBAPP_PORT") or 8850),
+        webapp_host=_env("WEBAPP_HOST") or "127.0.0.1",
         webapp_tunnel=(_env("WEBAPP_TUNNEL") or "").lower() in ("1", "true", "yes"),
+        webapp_direct_link=_direct_link(_env("WEBAPP_DIRECT_LINK")),
         cloudflared_path=_env("CLOUDFLARED_PATH") or "cloudflared",
         score_weights=weights,
         state_file=_env("STATE_FILE"),
@@ -208,4 +247,10 @@ def load_config() -> Config:
         limit_daily=_int_env("USER_DAILY_DOWNLOADS", 0),
         limit_size_gb=_float_env("USER_MAX_SIZE_GB", 0),
         limit_search_per_min=_int_env("USER_SEARCHES_PER_MINUTE", 0),
+        group_support=_bool_env("GROUP_SUPPORT", True),
+        group_natural_search=_bool_env("GROUP_NATURAL_SEARCH", True),
+        group_allowed_chats=_chat_ids_env("GROUP_ALLOWED_CHATS"),
+        group_leave_after=max(0, _int_env("GROUP_LEAVE_AFTER", 600)),
+        private_users=_chat_ids_env("PRIVATE_USER_IDS"),
+        private_open=_bool_env("PRIVATE_OPEN", False),
     )

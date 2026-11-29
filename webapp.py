@@ -153,6 +153,7 @@ class WebApp:
     async def start(self, host: str, port: int) -> None:
         app = web.Application()
         app.router.add_get("/app", self._index)
+        app.router.add_get("/", self._index)  # Direct Link Mini Apps are often registered with the bare domain
         app.router.add_get("/api/results", self._results)
         app.router.add_post("/api/add", self._add_handler)
         app.router.add_post("/api/search", self._search_handler)

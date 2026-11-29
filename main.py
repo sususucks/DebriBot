@@ -9,16 +9,19 @@ from dataclasses import dataclass, field
 from urllib.parse import unquote, urlparse
 
 import aiohttp
-from pyrogram import Client, filters, idle
+from pyrogram import Client, enums, filters, idle
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import (
     BotCommand,
+    BotCommandScopeAllGroupChats,
     BotCommandScopeChat,
+    BotCommandScopeChatMember,
     CallbackQuery,
     InlineKeyboardButton,
     WebAppInfo,
     InlineKeyboardMarkup,
     Message,
+    ReplyParameters,
 )
 
 from config import load_config
@@ -52,7 +55,9 @@ import release as release_mod
 import store
 import users
 import scoped
+import accessctl
 import adminbot
+import groups as groups_mod
 import webapp as webapp_mod
 import torrentsearch as search_mod
 import ytdlp as ytdlp_mod
@@ -83,6 +88,7 @@ debrid_http: aiohttp.ClientSession  # with DEBRID_PROXY it goes through the prox
 link_proxy: LinkProxy | None = None
 webapp_server: webapp_mod.WebApp | None = None
 webapp_tunnel_proc = None
+webapp_direct_link: str | None = None  # "bot/app" Direct Link Mini App, used for the group button
 webapp_base_url: str | None = None  # public https URL of the Mini App (None = disabled)
 providers: dict[str, DebridProvider] = {}
 user_service: dict[int, str] = {}
@@ -100,8 +106,12 @@ pending_libraries: dict[str, "LibrarySession"] = {}
 pending_media: dict[str, "MediaSession"] = {}
 tmdb_client: "tmdb_mod.Tmdb | None" = None  # optional: only set when TMDB_API_KEY is configured
 media_objs: dict[tuple[str, int], "tmdb_mod.Media"] = {}  # (kind, tmdb id) of titles recognised in searches
-queue_tasks: dict[int, "asyncio.Task"] = {}  # chat id -> live-refresh task of its /queue message
+queue_tasks: dict[tuple[int, int], "asyncio.Task"] = {}  # (chat id, user id) -> live-refresh task of their /queue message
 xfer_jobs: dict[str, tuple[asyncio.Task, int]] = {}  # cancel token -> (running transfer, user id)
+xfer_chat: dict[str, int] = {}  # cancel token -> chat it runs in (a revoked group stops its transfers)
+# user id -> (group chat id, message id) of their latest request in a group. A Mini App action has no
+# chat of its own, so its result is posted back to the group the person is working from.
+last_group: dict[int, tuple[int, int]] = {}
 progress_markup: dict[tuple[int, int], InlineKeyboardMarkup] = {}  # progress message -> its Cancel button
 pending_owner: dict[str, int] = {}  # link token -> user whose torrent produced it (when known)
 cancelled_torrents: set[tuple[str, str]] = set()  # (service, id) the user cancelled: monitors stop quietly
@@ -201,15 +211,109 @@ class DirectDownloadError(Exception):
 
 
 def _auth(_, __, update) -> bool:
+    """Is this person allowed to use the bot HERE? Group access and private access are separate:
+    in a group the member must be approved (and the group authorized, see group_scope); in a private
+    chat only admins and people an admin explicitly granted private access get in."""
     user = update.from_user
-    return bool(user) and users.authorize(user.id, user.username, user.first_name)
+    if not user:  # channel posts, anonymous admins: no identity, no access
+        return False
+    chat = getattr(update, "chat", None)
+    if groups_mod.is_group_chat(chat):
+        # In a group only people who are already authorized count. authorize() would also do the
+        # "first writer becomes admin" bootstrap, which must never be reachable from a random group.
+        ok = (not getattr(user, "is_bot", False) and users.group_authorized(chat.id)
+              and users.authorize_member(user.id, user.username, user.first_name))
+        if ok and getattr(update, "id", None):
+            last_group[user.id] = (chat.id, update.id)  # where Mini App results for them are posted
+        return ok
+    if not groups_mod.is_private_chat(chat):
+        return False
+    return users.authorize_private(user.id, user.username, user.first_name)
 
 
 auth = filters.create(_auth)
 
+# ---- groups: where the bot answers, and what in a group is addressed to it
+groups_mod.install_owner_tracking()  # every bot reply in a group is attributed to a member
+group_search_gate = groups_mod.Throttle(limit=6, window=60, min_gap=3)   # unsolicited searches, per member
+group_chat_gate = groups_mod.Throttle(limit=20, window=60)               # ... and per group
+group_recent = groups_mod.RecentQueries(ttl=60)
+group_hint_gate = groups_mod.Throttle(limit=1, window=600)               # "no access" hint, per member
+
+
+def _bot_username() -> str:
+    me = getattr(app, "me", None)
+    return (getattr(me, "username", None) or "").strip()
+
+
+async def _in_scope_group(_, __, message) -> bool:
+    chat = getattr(message, "chat", None)
+    # only groups the administrator authorized (/approvegroup): re-checked on every update
+    return groups_mod.is_group_chat(chat) and groups_mod.group_allowed(
+        chat.id, cfg.group_support, users.group_authorized
+    )
+
+
+group_scope = filters.create(_in_scope_group)
+chat_ok = filters.private | group_scope  # chats where commands are served
+
+
+async def _group_candidate(_, __, message) -> bool:
+    """Cheap pre-filter (no database): is this group message meant for the bot? Stores the verdict
+    as `message.group_intent` for the handlers."""
+    user = getattr(message, "from_user", None)
+    if not groups_mod.is_human(user) or getattr(message, "via_bot", None):
+        return False
+    if getattr(message, "forward_origin", None):
+        return False  # forwarded text is somebody else's words
+    parent = getattr(message, "reply_to_message", None)
+    reply_to_bot = bool(parent and getattr(getattr(parent, "from_user", None), "is_bot", False)
+                        and getattr(parent.from_user, "id", None) == getattr(getattr(app, "me", None), "id", -1))
+    intent = groups_mod.classify_group_text(
+        message.text or message.caption,
+        bot_username=_bot_username(),
+        reply_to_bot=reply_to_bot,
+        natural=cfg.group_natural_search and bool(cfg.search_sources),
+    )
+    message.group_intent = intent
+    return intent.kind != "ignore"
+
+
+async def _group_addressed(_, __, message) -> bool:
+    return bool(getattr(getattr(message, "group_intent", None), "addressed", False))
+
+
+async def _group_torrent_doc(_, __, message) -> bool:
+    document = getattr(message, "document", None)
+    name = (getattr(document, "file_name", None) or "").lower()
+    user = getattr(message, "from_user", None)
+    return name.endswith(".torrent") and groups_mod.is_human(user)
+
+
+group_candidate = filters.create(_group_candidate)
+group_addressed = filters.create(_group_addressed)
+group_torrent_doc = filters.create(_group_torrent_doc)
+ADMIN_CMDS = [*adminbot.ADMIN_COMMANDS, *accessctl.ACCESS_COMMANDS]
+ALL_CMDS = [*groups_mod.GROUP_COMMANDS, *ADMIN_CMDS]
+
 # Access requests, admin commands and /usage. Registered here, before the other handlers: Pyrogram
 # runs the first matching one, and the catch-all text handler would swallow the admin commands.
-adminbot.setup(app, auth, lambda: providers, lambda provider, torrent_id: cancel_torrent(provider, torrent_id))
+adminbot.setup(app, auth, lambda: providers, lambda provider, torrent_id: cancel_torrent(provider, torrent_id),
+               group_scope=group_scope)
+
+
+async def _stop_jobs(user_id: int | None = None, chat_id: int | None = None) -> None:
+    """Access was revoked: stop that person's (or that group's) running transfers right away."""
+    for token, (task, owner) in list(xfer_jobs.items()):
+        if (user_id is not None and owner == user_id) or (chat_id is not None and xfer_chat.get(token) == chat_id):
+            if not task.done():
+                task.cancel()
+
+
+# /adduser /removeuser /addprivate /removeprivate /approvegroup /removegroup, group authorization
+# and the "bot was added to a group" handling.
+accessctl.setup(app, auth, group_scope, enabled=cfg.group_support, leave_after=cfg.group_leave_after,
+                bot_username=lambda: _bot_username(), on_revoke=_stop_jobs)
 
 
 def human_size(size: float) -> str:
@@ -712,6 +816,12 @@ def describe(link: UnrestrictedLink, provider_name: str) -> str:
     return "\n".join(lines)
 
 
+def for_line(chat, user) -> str:
+    """'\\n👤 For <mention>' in a group: the card says who it was made for. Empty in a private chat."""
+    tag = tag_for(chat, getattr(user, "id", None), getattr(user, "first_name", None))
+    return f"\n👤 For {tag}" if tag else ""
+
+
 def action_keyboard(token: str) -> InlineKeyboardMarkup:
     # A bot cannot push a file to the user's disk: "📤 File" meant download on the server and
     # upload again. For service links the 🔗 Link is the direct route (the user's own browser
@@ -834,8 +944,8 @@ async def safe_edit(message: Message, text: str, **kwargs):
 
 # ---------------------------------------------------------------- comandos
 
-def build_help_text() -> str:
-    sources = ["hoster links", "direct file links", "magnets / .torrent", "DripFiles shares",
+def build_help_text(group: bool = False, admin: bool = False) -> str:
+    sources =["hoster links", "direct file links", "magnets / .torrent", "DripFiles shares",
                "controlc pastes", "filecrypt folders"]
     if cfg.ytdlp:
         sources.insert(2, "videos (yt-dlp)")
@@ -857,9 +967,17 @@ def build_help_text() -> str:
             "/library `[words]` — browse your debrid files",
             "/wget `URL [name]` — download a URL as is and upload it",
             "/service — switch debrid service",
-            "/settings · /indexers · /menu",
+            "/usage — your limits and usage",
+            "/settings · /indexers · /menu" if admin else "/settings · /menu",  # indexer health: admins only
         ]
     )
+    if group:
+        lines.append("")
+        if cfg.search_sources and cfg.group_natural_search:
+            lines.append("**In this group** you can also just type a title (`dune part two`) or "
+                         "mention me: `@%s title`." % (_bot_username() or "bot"))
+        lines.append("Everything is yours alone: your searches, downloads, library and settings follow "
+                     "**you**, and only you can press the buttons on your messages.")
     return "\n".join(lines)
 
 
@@ -872,16 +990,25 @@ def welcome_text(name: str | None = None) -> str:
     )
 
 
-def menu_text(user_id: int | None = None) -> str:
+def tag_for(chat, user_id: int | None, name: str | None = None) -> str:
+    """'👤 <mention>' when `chat` is a group (so everybody sees whose request this is), else ''."""
+    if user_id is None or not groups_mod.is_group_chat(chat):
+        return ""
+    return groups_mod.mention(user_id, name or users.display_name(user_id).lstrip("@"))
+
+
+def menu_text(user_id: int | None = None, chat=None) -> str:
     text = "**DEBRIDBOT**\nWhat do you want to do?"
     if user_id is not None and providers:
         text += f"\n\n🔌 Service: **{providers[active_slug(user_id)].name}**"
         if users.is_admin(user_id):
             text += " · 🛡 admin"
-    return text
+    tag = tag_for(chat, user_id)
+    return text + (f"\n👤 {tag}" if tag else "")
 
 
-def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+def menu_keyboard(user_id: int | None = None, group: bool = False) -> InlineKeyboardMarkup:
+    is_admin = user_id is not None and users.is_admin(user_id)
     rows = [
         [
             InlineKeyboardButton("🔎 Search", callback_data="mn:search"),
@@ -893,13 +1020,13 @@ def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("⚙️ Settings", callback_data="mn:settings"),
-            InlineKeyboardButton("📡 Indexers", callback_data="mn:indexers"),
+            *([InlineKeyboardButton("📡 Indexers", callback_data="mn:indexers")] if is_admin else []),  # admins only
         ],
     ]
     if len(providers) > 1:
         rows.append([InlineKeyboardButton("🔄 Switch service", callback_data="mn:service")])
     rows.append([InlineKeyboardButton("❓ Help", callback_data="mn:help")])
-    if user_id is not None and users.is_admin(user_id):
+    if user_id is not None and users.is_admin(user_id) and not group:  # panels never in a shared chat
         rows.append([adminbot.ADMIN_BUTTON])
     return InlineKeyboardMarkup(rows)
 
@@ -907,24 +1034,37 @@ def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
 HOME_ROW = [InlineKeyboardButton("🏠 Menu", callback_data="mn:home")]
 
 
-@app.on_message(filters.command("start") & filters.private & auth)
+@app.on_message(filters.command("start") & chat_ok & auth)
 async def cmd_start(_, message: Message):
+    in_group = groups_mod.is_group_chat(message.chat)
+    who = message.from_user
+    if in_group:
+        hello = welcome_text(tag_for(message.chat, who.id, who.first_name))
+        if cfg.search_sources and cfg.group_natural_search:
+            hello += "\nIn this group you can also just type a title, e.g. `dune part two`."
+        await message.reply_text(hello, reply_markup=menu_keyboard(who.id, group=True))
+        return
+    await message.reply_text(welcome_text(who.first_name), reply_markup=menu_keyboard(who.id))
+
+
+@app.on_message(filters.command("help") & chat_ok & auth)
+async def cmd_help(_, message: Message):
     await message.reply_text(
-        welcome_text(message.from_user.first_name), reply_markup=menu_keyboard(message.from_user.id)
+        build_help_text(group=groups_mod.is_group_chat(message.chat), admin=users.is_admin(message.from_user.id)),
+        reply_markup=InlineKeyboardMarkup([HOME_ROW]),
     )
 
 
-@app.on_message(filters.command("help") & filters.private & auth)
-async def cmd_help(_, message: Message):
-    await message.reply_text(build_help_text(), reply_markup=InlineKeyboardMarkup([HOME_ROW]))
-
-
-@app.on_message(filters.command("menu") & filters.private & auth)
+@app.on_message(filters.command("menu") & chat_ok & auth)
 async def cmd_menu(_, message: Message):
-    await message.reply_text(menu_text(message.from_user.id), reply_markup=menu_keyboard(message.from_user.id))
+    in_group = groups_mod.is_group_chat(message.chat)
+    await message.reply_text(
+        menu_text(message.from_user.id, message.chat),
+        reply_markup=menu_keyboard(message.from_user.id, group=in_group),
+    )
 
 
-@app.on_message(filters.command("service") & filters.private & auth)
+@app.on_message(filters.command("service") & chat_ok & auth)
 async def cmd_service(_, message: Message):
     if not providers:
         await message.reply_text("❌ No debrid services configured.")
@@ -935,7 +1075,7 @@ async def cmd_service(_, message: Message):
     )
 
 
-@app.on_message(filters.command("wget") & filters.private & auth)
+@app.on_message(filters.command("wget") & chat_ok & auth)
 async def cmd_wget(client: Client, message: Message):
     """/wget URL [name] — downloads the URL as is, without debrid or checks."""
     parts = message.text.split(maxsplit=2)
@@ -979,7 +1119,8 @@ async def cmd_wget(client: Client, message: Message):
     # session=http: it's our own download, it must not go through DEBRID_PROXY.
     # autoname: with no requested name, the server's wins (probing may fail)
     spawn(
-        transfer(client, message, link, session=http, raw=True, autoname=not rename)
+        transfer(client, message, link, session=http, raw=True, autoname=not rename,
+                 owner_id=message.from_user.id)
     )
 
 
@@ -991,7 +1132,8 @@ TORRENT_FILTERS = {
     "ready": ("✅", ("ready",)),
     "error": ("❌", ("error",)),
 }
-# last page/filter each chat was viewing, so "Back" doesn't send you to the first one
+# last page/filter each user was viewing, so "Back" doesn't send you to the first one
+# (keyed by user: in a group several members share one chat)
 torrents_view_state: dict[int, tuple[int, str]] = {}
 
 
@@ -1272,7 +1414,7 @@ async def torrent_detail_view(
     return text, InlineKeyboardMarkup(rows)
 
 
-@app.on_message(filters.command("torrents") & filters.private & auth)
+@app.on_message(filters.command("torrents") & chat_ok & auth)
 async def cmd_torrents(_, message: Message):
     if not providers:
         await message.reply_text("❌ No debrid services configured.")
@@ -1280,7 +1422,7 @@ async def cmd_torrents(_, message: Message):
     provider = provider_for(message.from_user.id)
     status = await message.reply_text(f"🔎 Fetching torrents from {provider.name}...")
     try:
-        text, keyboard = await torrents_list_view(provider, message.chat.id)
+        text, keyboard = await torrents_list_view(provider, message.from_user.id)
     except DebridError as exc:
         await safe_edit(status, f"❌ {exc}")
         return
@@ -1358,11 +1500,44 @@ async def cancel_torrent(provider: DebridProvider, torrent_id: str) -> None:
     await provider.delete_torrent(torrent_id)
 
 
+def mini_app_target(user_id: int, session=None) -> tuple[int, int | None] | None:
+    """Where a Mini App action posts its messages: the group the search came from, else a private chat
+    (only when the person may use one), else the group they last used the bot in. The Mini App
+    itself carries no chat. A group that is no longer authorized is never a target."""
+    chat_id = getattr(session, "chat_id", None)
+    if chat_id and users.group_authorized(chat_id):
+        return chat_id, getattr(session, "reply_to", None)
+    if users.private_allowed(user_id):
+        return user_id, None
+    chat_id, reply_to = last_group.get(user_id, (None, None))
+    if chat_id and users.group_authorized(chat_id):
+        return chat_id, reply_to
+    return None
+
+
+async def send_for_user(user_id: int, text: str, session=None) -> Message:
+    """app.send_message for a Mini App action. In a group it replies to the member's own message and
+    tags them, and the new message belongs to them (only they can press its buttons)."""
+    target = mini_app_target(user_id, session)
+    if target is None:
+        raise DebridError("Open the Mini App from the group where you use the bot, so I know where to answer.")
+    chat_id, reply_to = target
+    if chat_id == user_id:
+        return await app.send_message(user_id, text)
+    tag = groups_mod.mention(user_id, users.display_name(user_id).lstrip("@"))
+    sent = await app.send_message(
+        chat_id, f"{text}\n👤 {tag}",
+        reply_parameters=ReplyParameters(message_id=reply_to) if reply_to else None,
+    )
+    groups_mod.owners.set(chat_id, sent.id, user_id)
+    return sent
+
+
 async def retry_and_follow(user_id: int, provider: DebridProvider, torrent_id: str) -> str:
     """Retry and keep the user informed in chat like any other add (progress, then the file picker)."""
     info = await provider.torrent_info(torrent_id)
     new_id = await retry_torrent(provider, info)
-    message = await app.send_message(user_id, f"♻️ Retrying **{_md_safe(info.name[:100])}**...")
+    message = await send_for_user(user_id, f"♻️ Retrying **{_md_safe(info.name[:100])}**...")
     spawn(monitor_torrent(provider, message, new_id))
     return new_id
 
@@ -1426,7 +1601,7 @@ async def queue_autorefresh(message: Message, user_id: int, provider: DebridProv
         log.debug("queue autorefresh stopped", exc_info=True)
 
 
-@app.on_message(filters.command("queue") & filters.private & auth)
+@app.on_message(filters.command("queue") & chat_ok & auth)
 async def cmd_queue(_, message: Message):
     if not providers:
         await message.reply_text("❌ No debrid services configured.")
@@ -1441,11 +1616,12 @@ async def cmd_queue(_, message: Message):
         await safe_edit(status, f"❌ {exc}")
         return
     await safe_edit(status, text, reply_markup=keyboard)
-    old = queue_tasks.pop(message.chat.id, None)
+    # one live queue per member (a group chat is shared by many)
+    old = queue_tasks.pop((message.chat.id, uid), None)
     if old:
         old.cancel()
     if live:
-        queue_tasks[message.chat.id] = asyncio.create_task(queue_autorefresh(status, uid, provider, token))
+        queue_tasks[(message.chat.id, uid)] = asyncio.create_task(queue_autorefresh(status, uid, provider, token))
 
 
 async def handle_queue_callback(query: CallbackQuery, action: str, value: str):
@@ -1649,7 +1825,7 @@ def library_keyboard(token: str, session: LibrarySession) -> InlineKeyboardMarku
     return InlineKeyboardMarkup(rows)
 
 
-@app.on_message(filters.command("library") & filters.private & auth)
+@app.on_message(filters.command("library") & chat_ok & auth)
 async def cmd_library(_, message: Message):
     if not providers:
         await message.reply_text("❌ No debrid services configured.")
@@ -1769,7 +1945,7 @@ async def webapp_library_open(user_id: int, torrent_id: str) -> tuple[bool, str]
     """'Open in chat': the same file picker / link generation as everywhere else, in a chat message."""
     provider = provider_for(user_id)
     try:
-        message = await app.send_message(user_id, "📂 Opening from your library...")
+        message = await send_for_user(user_id, "📂 Opening from your library...")
         await present_torrent_picker(provider, message, torrent_id)
     except DebridError as exc:
         return False, str(exc)
@@ -1784,7 +1960,7 @@ def settings_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
     ]
     rows.append(
         [
-            InlineKeyboardButton("🛰 Indexer health", callback_data="mn:indexers"),
+            *([InlineKeyboardButton("🛰 Indexer health", callback_data="mn:indexers")] if users.is_admin(uid) else []),
             InlineKeyboardButton("🕘 Clear history", callback_data="st:h"),
         ]
     )
@@ -1811,14 +1987,17 @@ async def indexers_view() -> tuple[str, InlineKeyboardMarkup]:
     )
 
 
-@app.on_message(filters.command("settings") & filters.private & auth)
+@app.on_message(filters.command("settings") & chat_ok & auth)
 async def cmd_settings(_, message: Message):
     text, keyboard = settings_view(message.from_user.id)
     await message.reply_text(text, reply_markup=keyboard)
 
 
-@app.on_message(filters.command("indexers") & filters.private & auth)
+@app.on_message(filters.command("indexers") & chat_ok & auth)
 async def cmd_indexers(_, message: Message):
+    if not users.is_admin(message.from_user.id):
+        await message.reply_text("🔒 Indexer health is for admins only.")
+        return
     status = await message.reply_text("🛰 Checking indexers...")
     text, keyboard = await indexers_view()
     await safe_edit(status, text, reply_markup=keyboard)
@@ -1827,6 +2006,7 @@ async def cmd_indexers(_, message: Message):
 async def handle_menu_callback(query: CallbackQuery, action: str, value: str):
     uid = query.from_user.id
     msg = query.message
+    in_group = groups_mod.is_group_chat(msg.chat)
     try:
         if action == "st":
             cmd, _, arg = value.partition(":")
@@ -1855,10 +2035,10 @@ async def handle_menu_callback(query: CallbackQuery, action: str, value: str):
 
         if value == "home":
             await query.answer()
-            await safe_edit(msg, menu_text(uid), reply_markup=menu_keyboard(uid))
+            await safe_edit(msg, menu_text(uid, msg.chat), reply_markup=menu_keyboard(uid, group=in_group))
         elif value == "help":
             await query.answer()
-            await safe_edit(msg, build_help_text(), reply_markup=InlineKeyboardMarkup([HOME_ROW]))
+            await safe_edit(msg, build_help_text(group=in_group, admin=users.is_admin(uid)), reply_markup=InlineKeyboardMarkup([HOME_ROW]))
         elif value == "service":
             await query.answer()
             await safe_edit(msg, "🔄 Choose the active debrid service:", reply_markup=service_keyboard(uid))
@@ -1867,6 +2047,9 @@ async def handle_menu_callback(query: CallbackQuery, action: str, value: str):
             text, keyboard = settings_view(uid)
             await safe_edit(msg, text, reply_markup=keyboard)
         elif value == "indexers":
+            if not users.is_admin(uid):
+                await query.answer("Indexer health is for admins only.", show_alert=True)
+                return
             await query.answer("Checking indexers...")
             text, keyboard = await indexers_view()
             await safe_edit(msg, text, reply_markup=keyboard)
@@ -1877,12 +2060,12 @@ async def handle_menu_callback(query: CallbackQuery, action: str, value: str):
             if not cfg.search_sources:
                 await safe_edit(msg, "❌ Torrent search is disabled (SEARCH_SOURCES=none).", reply_markup=InlineKeyboardMarkup([HOME_ROW]))
                 return
-            text, keyboard = search_picker(uid)
+            text, keyboard = search_picker(uid, group=in_group)
             await safe_edit(msg, text, reply_markup=keyboard)
         elif value == "downloads":
             await query.answer()
             provider = provider_for(uid)
-            text, keyboard = await torrents_list_view(provider, msg.chat.id)
+            text, keyboard = await torrents_list_view(provider, uid)
             await safe_edit(msg, text, reply_markup=keyboard)
         elif value == "library":
             await query.answer("Loading your library...")
@@ -1897,11 +2080,11 @@ async def handle_menu_callback(query: CallbackQuery, action: str, value: str):
             token = remember_queue(QueueView(user_id=uid, slug=provider.slug))
             text, keyboard, live = await queue_render(uid, provider, token)
             await safe_edit(msg, text, reply_markup=keyboard)
-            old = queue_tasks.pop(msg.chat.id, None)
+            old = queue_tasks.pop((msg.chat.id, uid), None)
             if old:
                 old.cancel()
             if live:
-                queue_tasks[msg.chat.id] = asyncio.create_task(queue_autorefresh(msg, uid, provider, token))
+                queue_tasks[(msg.chat.id, uid)] = asyncio.create_task(queue_autorefresh(msg, uid, provider, token))
         else:
             await query.answer()
     except DebridError as exc:
@@ -2019,7 +2202,12 @@ async def handle_media_callback(query: CallbackQuery, action: str, value: str):
     try:
         if action == "tmi":  # from a search: open the title card in a new message
             session = pending_searches.get(token)
-            media = top_media(session) if session else None
+            # the button names the title it opens ("m603"); an old button without one means the top match
+            media = None
+            if session and arg:
+                media = next((x for x in top_medias(session, 1000) if media_ref(x) == arg), None)
+            elif session:
+                media = top_media(session)
             if not media:
                 await query.answer("These results have expired, search again.", show_alert=True)
                 return
@@ -2090,6 +2278,11 @@ class SearchSession:
     category: str = "All"
     sort: str = "recommended"
     errors: dict = field(default_factory=dict)
+    # group searches: who asked (a mention) and where, so every page says whose results they are and
+    # a Mini App action posts its outcome back to that group, replying to the original message
+    requester: str = ""
+    chat_id: int | None = None
+    reply_to: int | None = None
 
 
 def remember_search(session: SearchSession) -> str:
@@ -2114,7 +2307,9 @@ def search_text(session: SearchSession, errors: dict[str, str] | None = None) ->
     icon = release_mod.CATEGORY_ICONS.get(session.category, "🔎")
     lines = [
         f"🔍 **{_md_safe(session.query)}** · {icon} {session.category} · {len(session.results)} results"
-        f" · page {session.page + 1}/{pages}\n"
+        f" · page {session.page + 1}/{pages}"
+        + (f"\n👤 Requested by {session.requester}" if session.requester else "")
+        + "\n"
     ]
     for n, item in enumerate(session.results[start : start + SEARCH_PAGE_SIZE], start=1):
         size = human_size(item.size) if item.size else "? size"
@@ -2217,7 +2412,7 @@ async def attach_media(results: list[search_mod.TorrentResult]) -> None:
         return
     groups: dict[str, tuple[str, int | None, str | None]] = {}
     for r in results:
-        if r.group_key and r.group_key not in groups and len(groups) < 6:
+        if r.group_key and r.group_key not in groups and len(groups) < 8:
             rel = release_mod.parse_release(r.title)
             if len(rel.base) < 3:
                 continue
@@ -2238,19 +2433,46 @@ async def attach_media(results: list[search_mod.TorrentResult]) -> None:
         r.media = info.get(r.group_key)
 
 
-def top_media(session: "SearchSession"):
+ABOUT_MAX = 4  # most "About: ..." buttons under a search (the first match isn't always the one they meant)
+
+
+def top_medias(session: "SearchSession", limit: int = ABOUT_MAX) -> list:
+    """Distinct titles recognised in the results, best-ranked first (two releases can map to one title)."""
+    out, seen = [], set()
     for r in session.results:
-        if r.media:
-            return media_objs.get((r.media["kind"], r.media["id"]))
-    return None
+        if not r.media:
+            continue
+        key = (r.media["kind"], r.media["id"])
+        media = media_objs.get(key)
+        if media and key not in seen:
+            seen.add(key)
+            out.append(media)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def top_media(session: "SearchSession"):
+    found = top_medias(session, 1)
+    return found[0] if found else None
+
+
+def media_ref(media) -> str:
+    return f"{media.kind[0]}{media.id}"  # "m603" / "t1396": short, and survives a re-sort of the results
 
 
 def about_row(token: str, session: "SearchSession") -> list[list[InlineKeyboardButton]]:
-    media = top_media(session) if tmdb_client else None
-    if not media:
+    if not tmdb_client:
         return []
-    icon = "📺" if media.kind == "tv" else "🎬"
-    return [[InlineKeyboardButton(f"{icon} About: {media.label[:40]}", callback_data=f"tmi:{token}")]]
+    return [
+        [
+            InlineKeyboardButton(
+                f"{'📺' if media.kind == 'tv' else '🎬'} About: {media.label[:36]}",
+                callback_data=f"tmi:{token}:{media_ref(media)}",
+            )
+        ]
+        for media in top_medias(session)
+    ]
 
 
 def search_summary_keyboard(token: str, session: "SearchSession | None" = None) -> InlineKeyboardMarkup:
@@ -2300,23 +2522,45 @@ async def show_search(status: Message, user_id: int, query: str, category: str):
         sort=store.get(user_id, "sort", "recommended"),
         errors=errors,
     )
+    if groups_mod.is_group_chat(status.chat):
+        session.requester = tag_for(status.chat, user_id)
+        session.chat_id = status.chat.id
+        origin = getattr(status, "reply_to_message", None)
+        session.reply_to = getattr(origin, "id", None) or status.id
     token = remember_search(session)
-    if webapp_base_url:
-        # Mini App available: a short message + button; the chat list stays one tap away
+    who = f"\n👤 Requested by {session.requester}" if session.requester else ""
+    if webapp_base_url and webapp_direct_link and groups_mod.is_group_chat(status.chat):
+        # groups: a Direct Link Mini App through a plain URL button (web_app buttons are private-chat only)
         failed = ("\n⚠️ Unavailable: " + ", ".join(errors)) if errors else ""
         await safe_edit(
             status,
-            f"🔍 **{_md_safe(query)}** · {len(results)} results{failed}",
+            f"🔍 **{_md_safe(query)}** · {len(results)} results{who}{failed}",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [InlineKeyboardButton("🔎 Open Results", url=f"https://t.me/{webapp_direct_link}?startapp={token}")],
+                    [InlineKeyboardButton("💬 Show in chat", callback_data=f"tsp:{token}:0")],
+                    *(about_row(token, session)),
+                ]
+            ),
+        )
+        return
+    if webapp_base_url and not groups_mod.is_group_chat(status.chat):
+        # Mini App available: a short message + button; the chat list stays one tap away
+        # (web_app buttons are rejected by Telegram outside private chats, so groups get the list)
+        failed = ("\n⚠️ Unavailable: " + ", ".join(errors)) if errors else ""
+        await safe_edit(
+            status,
+            f"🔍 **{_md_safe(query)}** · {len(results)} results{who}{failed}",
             reply_markup=search_summary_keyboard(token, session),
         )
         return
     await safe_edit(status, search_text(session), reply_markup=search_keyboard(token, session))
 
 
-def search_picker(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+def search_picker(user_id: int, group: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     category = store.get(user_id, "category", "All")
     rows = category_rows("tcd", category)
-    recent = store.history(user_id, 6)
+    recent = [] if group else store.history(user_id, 6)  # search history is personal: never in a group
     for n, entry in enumerate(recent):
         tag = "" if entry["c"] == "All" else f" · {release_mod.CATEGORY_ICONS.get(entry['c'], '')}"
         rows.append([InlineKeyboardButton(f"🕘 {entry['q'][:40]}{tag}", callback_data=f"tsh:{n}")])
@@ -2325,12 +2569,13 @@ def search_picker(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         "🔍 **Search torrents**\n"
         f"Category: {release_mod.CATEGORY_ICONS[category]} **{category}** (tap to change)\n\n"
         "Send `/search your query`, e.g. `/search ubuntu 24.04`."
+        + (" Or just type the title." if group and cfg.group_natural_search else "")
         + ("\n\nRecent searches:" if recent else "")
     )
     return text, InlineKeyboardMarkup(rows)
 
 
-@app.on_message(filters.command("search") & filters.private & auth)
+@app.on_message(filters.command("search") & chat_ok & auth)
 async def cmd_search(_, message: Message):
     if not cfg.search_sources:
         await message.reply_text("❌ Torrent search is disabled (SEARCH_SOURCES=none).")
@@ -2340,11 +2585,16 @@ async def cmd_search(_, message: Message):
         return
     parts = message.text.split(maxsplit=1)
     query = parts[1].strip() if len(parts) > 1 else ""
-    uid = message.from_user.id
+    uid = message.from_user.id  # the member who wrote it, never the group id
+    in_group = groups_mod.is_group_chat(message.chat)
     if not query:
-        text, keyboard = search_picker(uid)
+        text, keyboard = search_picker(uid, group=in_group)
         await message.reply_text(text, reply_markup=keyboard)
         return
+    await run_group_or_private_search(message, uid, query)
+
+
+async def run_group_or_private_search(message: Message, uid: int, query: str):
     status = await message.reply_text(f"🔍 Searching for **{_md_safe(query)}**...")
     await show_search(status, uid, query, store.get(uid, "category", "All"))
 
@@ -2358,7 +2608,7 @@ async def handle_search_prefs(query: CallbackQuery, action: str, value: str):
             return
         store.put(uid, "category", value)
         await query.answer(f"Category: {value}")
-        text, keyboard = search_picker(uid)
+        text, keyboard = search_picker(uid, group=groups_mod.is_group_chat(query.message.chat))
         await safe_edit(query.message, text, reply_markup=keyboard)
         return
     try:
@@ -2519,9 +2769,24 @@ async def add_search_result(
     return await start_torrent(provider, message, raw=raw, filename=f"{item.title[:80]}.torrent")
 
 
+WEBAPP_SEARCH_CACHE_TTL = 120  # seconds a Mini App search is reused when the same category is picked again
+_webapp_search_cache: dict[tuple[int, str, str], tuple[float, list, dict]] = {}
+
+
 async def webapp_search(user_id: int, session: SearchSession, query: str, category: str) -> None:
     """Mini App search box / category chips: re-run the search into the same session."""
-    results, errors = await run_search(user_id, query, category)
+    key = (user_id, query.casefold(), category)
+    now = time.monotonic()
+    for k in [k for k, v in _webapp_search_cache.items() if now - v[0] > WEBAPP_SEARCH_CACHE_TTL]:
+        _webapp_search_cache.pop(k, None)
+    hit = _webapp_search_cache.get(key)
+    if hit is not None:  # same query + category a moment ago (e.g. switching back and forth): instant
+        results, errors = list(hit[1]), dict(hit[2])
+    else:
+        results, errors = await run_search(user_id, query, category)
+        _webapp_search_cache[key] = (now, results, errors)
+        while len(_webapp_search_cache) > 40:
+            _webapp_search_cache.pop(next(iter(_webapp_search_cache)))
     session.results, session.errors = results, errors
     session.query, session.category, session.page = query, category, 0
 
@@ -2532,7 +2797,10 @@ async def webapp_add(user_id: int, session: SearchSession, index: int) -> tuple[
         return False, "No debrid services configured."
     provider = provider_for(user_id)
     item = session.results[index]
-    message = await app.send_message(user_id, f"🔎 From Mini App: **{_md_safe(item.title[:100])}**")
+    try:
+        message = await send_for_user(user_id, f"🔎 From Mini App: **{_md_safe(item.title[:100])}**", session)
+    except DebridError as exc:
+        return False, str(exc)
     if await add_search_result(provider, message, item):
         return True, f"Added to {provider.name}. Progress is in the chat."
     return False, "Could not add it, see the chat for details."
@@ -2546,18 +2814,28 @@ async def handle_document(client: Client, message: Message):
     if not document.file_name or not document.file_name.lower().endswith(".torrent"):
         await message.reply_text("I only accept `.torrent` files.")
         return
+    await add_torrent_document(client, message)
+
+
+async def add_torrent_document(client: Client, message: Message):
+    """A .torrent file sent by `message.from_user`: added to THAT user's account."""
     if not providers:
         await message.reply_text("❌ No debrid services configured for torrents.")
         return
     buffer = await client.download_media(message, in_memory=True)
     raw = bytes(buffer.getbuffer())
     provider = provider_for(message.from_user.id)
-    await start_torrent(provider, message, raw=raw, filename=document.file_name)
+    await start_torrent(provider, message, raw=raw, filename=message.document.file_name)
 
 
 @app.on_message(filters.text & filters.private & auth)
 async def handle_text(_, message: Message):
-    parts = message.text.strip().split()
+    await process_text(message, message.text.strip())
+
+
+async def process_text(message: Message, body: str):
+    """Links, magnets and pastes. `body` is the message text (in a group: without the @mention)."""
+    parts = body.split()
     text = parts[0]
     if text.startswith("/"):
         return
@@ -2567,7 +2845,7 @@ async def handle_text(_, message: Message):
             await message.reply_text("❌ No debrid services configured for torrents.")
             return
         provider = provider_for(message.from_user.id)
-        await start_torrent(provider, message, magnet=message.text.strip())
+        await start_torrent(provider, message, magnet=body)
         return
 
     if not is_url(text):
@@ -2590,7 +2868,7 @@ async def handle_text(_, message: Message):
         if not providers:
             await message.reply_text("❌ No debrid services configured.")
             return
-        urls, password = parse_filecrypt_jobs(message.text)
+        urls, password = parse_filecrypt_jobs(body)
         if not urls:
             urls = [text]
             password = parts[1] if len(parts) > 1 else None
@@ -2693,6 +2971,67 @@ async def handle_text(_, message: Message):
         await safe_edit(status, "⬇️ Direct link detected...")
     token = remember(link, provider_name)
     await safe_edit(status, describe(link, provider_name), reply_markup=action_keyboard(token))
+
+
+# ---------------------------------------------------------------- groups
+
+async def _group_human(_, __, message) -> bool:
+    return groups_mod.is_human(getattr(message, "from_user", None))
+
+
+group_human = filters.create(_group_human)
+
+
+@app.on_message(filters.text & group_scope & group_candidate & auth)
+async def handle_group_text(_, message: Message):
+    """Text in a group that is meant for the bot (see groups.classify_group_text). The member is
+    `message.from_user`: searches, ownership, limits and the debrid account all follow that id,
+    never the group's."""
+    intent = getattr(message, "group_intent", None)
+    if intent is None:
+        return
+    uid, chat_id = message.from_user.id, message.chat.id
+    if intent.kind == "hint":
+        await message.reply_text("👋 Tell me a title: `@%s dune part two`, or use /search." % (_bot_username() or "bot"))
+        return
+    if intent.kind == "search":
+        if not cfg.search_sources or not providers:
+            if intent.addressed:
+                await message.reply_text("❌ Torrent search is not available.")
+            return
+        if not intent.addressed:  # unsolicited: rate limits so chatter can't hammer the indexers
+            if not group_chat_gate.allow(chat_id) or not group_search_gate.allow((chat_id, uid)):
+                return
+            if not group_recent.fresh(chat_id, uid, intent.payload):
+                return
+        await run_group_or_private_search(message, uid, intent.payload)
+        return
+    if not providers:
+        await message.reply_text("❌ No debrid services configured.")
+        return
+    if intent.kind == "magnet":
+        await start_torrent(provider_for(uid), message, magnet=intent.payload)
+    elif intent.kind == "url":
+        await process_text(message, intent.payload)
+
+
+@app.on_message(filters.document & group_scope & group_torrent_doc & auth)
+async def handle_group_document(client: Client, message: Message):
+    await add_torrent_document(client, message)
+
+
+@app.on_message(
+    group_scope & group_human & ~auth & (filters.command(ALL_CMDS) | (group_candidate & group_addressed))
+)
+async def group_gate(_, message: Message):
+    """Someone without access addressed the bot in a group: one short answer with a Request access
+    button (the admin gets the request with Approve / Reject buttons), then silence."""
+    user = message.from_user
+    users.note_profile(user.id, user.username, user.first_name)  # so an admin can find them by @username
+    if not group_hint_gate.allow((message.chat.id, user.id)):
+        return
+    text, markup = adminbot._gate_message(user.id)
+    await message.reply_text(f"{tag_for(message.chat, user.id, user.first_name)}\n{text}", reply_markup=markup)
 
 
 MAX_CONTAINER_LINKS = 20
@@ -2893,10 +3232,11 @@ async def start_torrent(
     return True
 
 
-async def notify(status: Message, kind: str, name: str) -> None:
-    """Optional push notification (a new message pings the phone; edits don't). Off by default."""
+async def notify(status: Message, kind: str, name: str, uid: int | None = None) -> None:
+    """Optional push notification (a new message pings the phone; edits don't). Off by default.
+    The preference is the user's (`uid`); the chat id only stands in for it in a private chat."""
     try:
-        if settings_mod.get(status.chat.id, f"notify_{kind}"):
+        if settings_mod.get(status.chat.id if uid is None else uid, f"notify_{kind}"):
             icon = "✅" if kind == "ready" else "❌"
             await status.reply_text(f"{icon} **{name[:120]}** is {'ready' if kind == 'ready' else 'not available (failed)'}.")
     except Exception:
@@ -2912,6 +3252,8 @@ async def monitor_torrent(
     note: str = "",
 ):
     last_text = ""
+    # groups allow far fewer edits per minute: poll (and so edit) half as often there
+    poll = 20 if groups_mod.is_group_chat(getattr(status, "chat", None)) else 10
     deadline = time.monotonic() + 3 * 3600
     while time.monotonic() < deadline:
         if (provider.slug, str(torrent_id)) in cancelled_torrents:
@@ -2932,7 +3274,7 @@ async def monitor_torrent(
 
         if info.status == "error":
             await safe_edit(status, f"❌ Torrent error: {info.detail or 'unknown'}")
-            await notify(status, "failed", info.name)
+            await notify(status, "failed", info.name, getattr(provider, "uid", None))
             return
 
         if info.needs_file_selection or info.status == "select":
@@ -2973,7 +3315,7 @@ async def monitor_torrent(
 
         if info.status == "ready":
             await offer_ready_files(provider, status, torrent_id, info)
-            await notify(status, "ready", info.name)
+            await notify(status, "ready", info.name, getattr(provider, "uid", None))
             return
 
         text = (
@@ -2992,7 +3334,7 @@ async def monitor_torrent(
         if text != last_text:
             await safe_edit(status, text)
             last_text = text
-        await asyncio.sleep(10)
+        await asyncio.sleep(poll)
 
     await safe_edit(status, "⏰ Timed out. Use /torrents to check the status.")
 
@@ -3242,14 +3584,30 @@ async def send_torrent_file_card(
 async def on_callback(client: Client, query: CallbackQuery):
     action, _, value = query.data.partition(":")
 
+    if action in accessctl.ACTIONS:  # confirm a username change / authorize or leave a group
+        await accessctl.handle_callback(client, query, action, value)
+        return
+
     if action in adminbot.ACCESS_ACTIONS:  # request access / approve / reject / admin panels
         await adminbot.handle_callback(client, query, action, value)
         return
 
     me = query.from_user
-    if not users.authorize(me.id, me.username, me.first_name):
-        await query.answer("Not authorized. Send /start to request access.", show_alert=True)
+    chat = getattr(query.message, "chat", None)
+    in_group = groups_mod.is_group_chat(chat)
+    # Access is re-checked on EVERY button press, so a revocation applies to menus that are already open.
+    if in_group:
+        if not groups_mod.group_allowed(chat.id, cfg.group_support, users.group_authorized):
+            await query.answer("This bot is not enabled in this group.", show_alert=True)
+            return
+        if not users.authorize_member(me.id, me.username, me.first_name):  # never bootstraps an admin
+            await query.answer("You don't have access to DebriBot. Ask for it in the group.", show_alert=True)
+            return
+    elif not users.authorize_private(me.id, me.username, me.first_name):
+        await query.answer("🔒 Private access is disabled. Please return to the official group.", show_alert=True)
         return
+    if in_group:
+        last_group[me.id] = (chat.id, query.message.id)
 
     if action == "xc":  # 🚫 Cancel on a running download/upload
         await handle_cancel_callback(query, value)
@@ -3257,6 +3615,13 @@ async def on_callback(client: Client, query: CallbackQuery):
 
     if action == "noop":  # page indicator, does nothing
         await query.answer()
+        return
+
+    # In a group every button belongs to the member its message was produced for.
+    verdict = groups_mod.check_callback(action, value, me.id, query.message)
+    if not verdict.ok:
+        log.info("group callback %s refused for %s in %s: %s", action, me.id, chat.id, verdict.reason)
+        await query.answer(verdict.text, show_alert=True)
         return
 
     if action == "tf":
@@ -3388,20 +3753,19 @@ async def on_callback(client: Client, query: CallbackQuery):
 
         if action == "link":
             await query.answer()
+            # In a group the link is posted right there, tagging the member it was made for.
+            head = describe(link, provider_name) + for_line(query.message.chat, query.from_user)
             if is_ytdlp:
                 if link_proxy:
                     await safe_edit(
                         query.message,
-                        describe(link, provider_name)
+                        head
                         + f"\n\n🔗 [Download]({public_url(link)})\n\n"
                         "__The relay resolves the temporary URL when the download starts. "
                         "For HLS/DASH use 📤 File or 💧 DripFiles.__",
                     )
                     return
-                await safe_edit(
-                    query.message,
-                    describe(link, provider_name) + "\n\n🎬 Getting direct URL...",
-                )
+                await safe_edit(query.message, head + "\n\n🎬 Getting direct URL...")
                 try:
                     direct = await ytdlp_mod.stream_url(
                         link.url, ytdlp_format(link)
@@ -3409,23 +3773,20 @@ async def on_callback(client: Client, query: CallbackQuery):
                 except ytdlp_mod.YtDlpError as exc:
                     await safe_edit(
                         query.message,
-                        describe(link, provider_name)
+                        head
                         + f"\n\n❌ No usable direct URL: {exc}\n"
                         "Try the **📤 File** or **💧 DripFiles** option.",
                     )
                     return
                 await safe_edit(
                     query.message,
-                    describe(link, provider_name)
+                    head
                     + f"\n\n🔗 [Download]({direct})\n\n"
                     "__Temporary platform URL; it may expire. "
                     "For HLS/DASH use 📤 File or 💧 DripFiles.__",
                 )
                 return
-            await safe_edit(
-                query.message,
-                describe(link, provider_name) + f"\n\n🔗 [Download]({public_url(link)})",
-            )
+            await safe_edit(query.message, head + f"\n\n🔗 [Download]({public_url(link)})")
             return
 
         if action == "drip":
@@ -3452,6 +3813,7 @@ async def on_callback(client: Client, query: CallbackQuery):
                     link,
                     session=session_for(provider_name),
                     via_ytdlp=is_ytdlp,
+                    owner_id=query.from_user.id,
                 )
             )
             return
@@ -3494,6 +3856,7 @@ async def on_callback(client: Client, query: CallbackQuery):
                 link,
                 session=session_for(provider_name),
                 via_ytdlp=is_ytdlp,
+                owner_id=query.from_user.id,
             )
         )
 
@@ -3505,7 +3868,7 @@ async def handle_torrent_callback(query: CallbackQuery, action: str, value: str)
         await query.answer("That service is no longer configured.", show_alert=True)
         return
 
-    chat_id = query.message.chat.id
+    chat_id = query.from_user.id  # view state is per member (a group chat is shared by many)
     try:
         if action == "torlist":
             await query.answer()
@@ -3746,6 +4109,7 @@ async def begin_job(progress: Message, user_id: int) -> str:
     """Make the running transfer cancellable: a 🚫 Cancel button on its progress message."""
     token = uuid.uuid4().hex[:10]
     xfer_jobs[token] = (asyncio.current_task(), user_id)
+    xfer_chat[token] = progress.chat.id
     markup = InlineKeyboardMarkup([[InlineKeyboardButton("🚫 Cancel", callback_data=f"xc:{token}")]])
     progress_markup[(progress.chat.id, progress.id)] = markup
     try:
@@ -3759,6 +4123,7 @@ def end_job(progress: Message, token: str | None) -> None:
     """Call before the final message so it is not edited back into having a Cancel button."""
     if token:
         xfer_jobs.pop(token, None)
+        xfer_chat.pop(token, None)
     progress_markup.pop((progress.chat.id, progress.id), None)
 
 
@@ -3783,16 +4148,19 @@ async def transfer(
     via_ytdlp: bool = False,
     raw: bool = False,
     autoname: bool = False,
+    owner_id: int | None = None,
 ):
     progress = await message.reply_text("⬇️ Downloading...")
+    # The owner is the user, not the chat: in a group the chat id belongs to nobody in particular.
+    owner_id = message.chat.id if owner_id is None else owner_id
     # yt-dlp runs in a worker thread that a cancel could not stop, so it gets no Cancel button
-    job = None if via_ytdlp else await begin_job(progress, message.chat.id)
+    job = None if via_ytdlp else await begin_job(progress, owner_id)
     path = None
     try:
         path, link = await materialize_download(
             link, progress, session=session, via_ytdlp=via_ytdlp, raw=raw, autoname=autoname
         )
-        await upload_to_telegram(client, message.chat.id, path, link, progress)
+        await upload_to_telegram(client, message.chat.id, path, link, progress, tag_for(message.chat, owner_id))
         end_job(progress, job)
         await progress.delete()
     except asyncio.CancelledError:
@@ -3803,6 +4171,9 @@ async def transfer(
         extra = ""
         if not via_ytdlp:
             extra = f"\n🔗 [Download]({public_url(link)})"
+            tag = tag_for(message.chat, owner_id)
+            if tag:
+                extra += f"\n👤 For {tag}"
         await safe_edit(
             progress,
             f"❌ The file is {human_size(exc.size)} and exceeds the 2 GB limit."
@@ -3884,10 +4255,12 @@ async def transfer_to_dripfiles(
     link: UnrestrictedLink,
     session: aiohttp.ClientSession | None = None,
     via_ytdlp: bool = False,
+    owner_id: int | None = None,
 ):
     """Downloads the file and uploads it to DripFiles; returns the public link."""
     progress = await message.reply_text("⬇️ Downloading for DripFiles...")
-    job = None if via_ytdlp else await begin_job(progress, message.chat.id)
+    owner_id = message.chat.id if owner_id is None else owner_id
+    job = None if via_ytdlp else await begin_job(progress, owner_id)
     path = None
     try:
         path, link = await materialize_download(
@@ -3938,13 +4311,12 @@ async def transfer_to_dripfiles(
             expire_note = "\n⏱ Expires in ~2 days (free plan)."
         msg_note = f"\n💬 {drip_message}" if drip_message else ""
         end_job(progress, job)
-        await safe_edit(
-            progress,
-            describe(link, "DripFiles")
-            + f"\n\n💧 [Download from DripFiles]({url})"
-            + msg_note
-            + expire_note,
+        final_text = (
+            describe(link, "DripFiles") + f"\n\n💧 [Download from DripFiles]({url})" + msg_note + expire_note
         )
+        # in a group the share link is posted there, tagging the member it was made for
+        tag = tag_for(message.chat, owner_id)
+        await safe_edit(progress, final_text + (f"\n\n👤 For {tag}" if tag else ""))
     except asyncio.CancelledError:
         end_job(progress, job)
         await safe_edit(progress, "🚫 Cancelled. Nothing was uploaded to DripFiles.")
@@ -4123,10 +4495,10 @@ async def upload_progress(current: int, total: int, progress: Message, last_edit
 
 
 async def upload_to_telegram(
-    client: Client, chat_id: int, path: str, link: UnrestrictedLink, progress: Message
+    client: Client, chat_id: int, path: str, link: UnrestrictedLink, progress: Message, tag: str = ""
 ):
     await safe_edit(progress, "⬆️ Uploading to Telegram...")
-    caption = f"📄 **{link.filename}**\n🌐 {link.host}"
+    caption = f"📄 **{link.filename}**\n🌐 {link.host}" + (f"\n👤 For {tag}" if tag else "")
     last_edit = [0.0]
     kwargs = dict(caption=caption, progress=upload_progress, progress_args=(progress, last_edit))
     if path.lower().endswith((".mp4", ".mkv", ".mov", ".webm")):
@@ -4180,7 +4552,8 @@ async def main():
             cfg.link_proxy_port,
         )
 
-    global webapp_server, webapp_tunnel_proc, webapp_base_url
+    global webapp_server, webapp_tunnel_proc, webapp_base_url, webapp_direct_link
+    webapp_direct_link = cfg.webapp_direct_link
     store.configure(cfg.state_file)
     users.configure(
         cfg.db_file,
@@ -4188,6 +4561,9 @@ async def main():
         allowed=cfg.allowed_users,
         defaults={"active": cfg.limit_active, "daily": cfg.limit_daily,
                   "size": cfg.limit_size_gb, "search": cfg.limit_search_per_min},
+        private=cfg.private_users,
+        private_open=cfg.private_open,
+        groups=cfg.group_allowed_chats,
     )
     imported = users.import_legacy(store.legacy_users())  # people who used the bot before multi-user
     if imported:
@@ -4198,10 +4574,10 @@ async def main():
                 cfg.bot_token, pending_searches.get, webapp_add, webapp_search,
                 queue_list=webapp_queue, queue_act=webapp_queue_action,
                 allowed_users=cfg.allowed_users,
-                is_authorized=users.is_authorized,
+                is_authorized=users.may_use,
                 library_list=webapp_library, library_open=webapp_library_open,
             )
-            await webapp_server.start("127.0.0.1", cfg.webapp_port)
+            await webapp_server.start(cfg.webapp_host, cfg.webapp_port)
             if cfg.webapp_url:
                 webapp_base_url = cfg.webapp_url
             else:
@@ -4275,7 +4651,6 @@ async def main():
             BotCommand("queue", "Active, queued, completed and failed downloads"),
             BotCommand("library", "Browse and search everything in your debrid"),
             BotCommand("settings", "Preferences: quality, size, cached only, notifications"),
-            BotCommand("indexers", "Indexer health"),
             BotCommand("usage", "Your limits and usage"),
             BotCommand("menu", "Main menu"),
             *(
@@ -4287,18 +4662,51 @@ async def main():
         ]
     )
     await app.set_bot_commands(base_commands)
+    if cfg.group_support:  # groups are the main interface: the same commands as a private chat
+        try:
+            await app.set_bot_commands(
+                [BotCommand("start", "Open the menu"), *base_commands], scope=BotCommandScopeAllGroupChats()
+            )
+        except Exception as exc:
+            log.warning("Could not set the group command menu: %s", exc)
     for admin_id in users.admin_ids():  # admins also get the admin commands in their "/" menu
         try:
             await app.set_bot_commands(
-                [*base_commands, *adminbot.ADMIN_BOT_COMMANDS], scope=BotCommandScopeChat(chat_id=admin_id)
+                [*base_commands, BotCommand("indexers", "Admin: indexer health"),
+                 *adminbot.ADMIN_BOT_COMMANDS, *accessctl.BOT_COMMANDS],
+                scope=BotCommandScopeChat(chat_id=admin_id),
             )
         except Exception as exc:  # e.g. the admin never opened the chat with the bot yet
             log.debug("admin command menu for %s skipped: %s", admin_id, exc)
+    if cfg.group_support:  # admins keep /indexers in the "/" menu inside the authorized groups too
+        for g in users.list_groups():
+            if g["status"] != "approved":
+                continue
+            for admin_id in users.admin_ids():
+                try:
+                    await app.set_bot_commands(
+                        [BotCommand("start", "Open the menu"), *base_commands,
+                         BotCommand("indexers", "Admin: indexer health")],
+                        scope=BotCommandScopeChatMember(chat_id=g["chat_id"], user_id=admin_id),
+                    )
+                except Exception as exc:
+                    log.debug("group command menu for admin %s in %s skipped: %s", admin_id, g["chat_id"], exc)
     me = await app.get_me()
     services = ", ".join(p.name for p in providers.values()) or "(ninguno)"
     if cfg.ytdlp:
         services = f"{services}, yt-dlp" if providers else "yt-dlp"
     log.info("Bot @%s started. Services: %s", me.username, services)
+    if cfg.group_support:
+        log.info(
+            "Groups enabled (natural-text search %s). Only administrator-approved groups are served "
+            "(%d authorized now); others get a notice and the bot leaves after %ss. Private chats are "
+            "open to admins and %d explicitly allowed user(s). Plain-text searches also need privacy "
+            "mode OFF in BotFather.",
+            "on" if cfg.group_natural_search else "off",
+            sum(1 for g in users.list_groups() if g["status"] == "approved"),
+            cfg.group_leave_after,
+            len(users.private_users()),
+        )
     await idle()
     await app.stop()
     if webapp_server:

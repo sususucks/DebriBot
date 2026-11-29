@@ -15,6 +15,7 @@ from pyrogram import enums, filters
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+import groups as groups_mod
 import scoped
 import store
 import users
@@ -23,12 +24,13 @@ from debrid.base import DebridError
 log = logging.getLogger("bot.admin")
 
 ACCESS_ACTIONS = frozenset({"rq", "ra", "adm"})
-ADMIN_COMMANDS = ["admin", "users","adduser", "removeuser", "userinfo", "stats", "downloads", "setlimit"]
+# Admin panels list other people's data, so they only work in a private chat. The commands that
+# change who may use the bot (/adduser, /removeuser, /approvegroup ...) live in accessctl.py and
+# also work inside groups.
+ADMIN_COMMANDS = ["admin", "users", "userinfo", "stats", "downloads", "setlimit"]
 ADMIN_BOT_COMMANDS = [
     BotCommand("admin", "Admin: open the admin panel"),
     BotCommand("users", "Admin: list users and pending requests"),
-    BotCommand("adduser", "Admin: authorize a user (/adduser ID)"),
-    BotCommand("removeuser", "Admin: revoke access (/removeuser ID)"),
     BotCommand("userinfo", "Admin: details, limits and activity (/userinfo ID)"),
     BotCommand("stats", "Admin: bot statistics"),
     BotCommand("downloads", "Admin: every user's downloads, with cancel"),
@@ -36,6 +38,7 @@ ADMIN_BOT_COMMANDS = [
 ]
 PLAIN = enums.ParseMode.DISABLED  # names/usernames/titles are user data: never interpret them as markdown
 
+revoke_hook = None                 # set by accessctl.setup(): async fn(user_id=None, chat_id=None)
 _providers = lambda: {}            # set by setup(): the configured debrid providers
 _cancel = None                     # set by setup(): main.cancel_torrent (also silences the chat monitor)
 _app = None
@@ -112,6 +115,22 @@ async def notify_admins(text: str, markup=None) -> int:
     return sent
 
 
+async def announce(uid: int, group_text: str, dm_text: str) -> bool:
+    """Tell a person about a decision. People now live in the group, so the message goes to the group
+    where they asked (tagging them; `{tag}` in group_text), else to them privately (they may never
+    have started the bot, so that can fail)."""
+    row = users.get_user(uid) or {}
+    chat = row.get("request_chat")
+    if chat and users.group_authorized(chat):
+        name = (row.get("name") or (users.get_profile(uid) or {}).get("name"))
+        try:
+            await _app.send_message(chat, group_text.format(tag=groups_mod.mention(uid, name)))
+            return True
+        except Exception as exc:
+            log.info("Could not announce in %s: %s", chat, exc)
+    return await _tell(uid, dm_text)
+
+
 # ---------------------------------------------------------------- not authorized: request access
 
 def _request_keyboard() -> InlineKeyboardMarkup:
@@ -127,12 +146,20 @@ def _gate_message(uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
         return "🚫 Your access to this bot was revoked. Contact the admin if this is a mistake.", None
     if status == "rejected" and time.time() - (row.get("decided_at") or 0) < users.REREQUEST_COOLDOWN:
         return "❌ Your last request was declined. You can ask again later.", None
-    return "🔒 This bot is private. Tap below to ask the admin for access.", _request_keyboard()
+    return "🔒 You don't have access to DebriBot yet. Tap below to ask the admin.", _request_keyboard()
 
 
 async def _handle_request(query: CallbackQuery) -> None:
     me = query.from_user
-    result = users.request_access(me.id, me.username, me.first_name)
+    chat = getattr(query.message, "chat", None)
+    in_group = groups_mod.is_group_chat(chat)
+    if in_group and not users.group_authorized(chat.id):
+        await query.answer("DebriBot is not enabled in this group.", show_alert=True)
+        return
+    if not in_group:  # a private chat has no request flow any more: people ask in the group
+        await query.answer("Please ask for access in the official group.", show_alert=True)
+        return
+    result = users.request_access(me.id, me.username, me.first_name, chat.id)
     if result == "approved":
         await query.answer("You already have access. Send /start.", show_alert=True)
         return
@@ -144,16 +171,27 @@ async def _handle_request(query: CallbackQuery) -> None:
         await query.answer(text, show_alert=True)
         return
     await query.answer("Request sent.")
-    await _safe_edit(query.message, "⏳ Request sent. You'll get a message when an admin decides.")
+    owner = groups_mod.owners.owner_of(query.message)
+    if owner in (None, me.id):  # somebody else's gate message keeps its button for its owner
+        await _safe_edit(query.message, "⏳ Request sent. You'll get a message here when an admin decides.")
+    approval = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Approve", callback_data=f"ra:ok:{me.id}"),
+        InlineKeyboardButton("❌ Reject", callback_data=f"ra:no:{me.id}"),
+    ]])
+    where = f" in {(chat.title or 'a group')[:40]}" if chat.title else ""
     delivered = await notify_admins(
-        f"🔑 Access request\n{who({'id': me.id, 'username': me.username, 'name': me.first_name})}",
-        InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ Approve", callback_data=f"ra:ok:{me.id}"),
-            InlineKeyboardButton("❌ Reject", callback_data=f"ra:no:{me.id}"),
-        ]]),
+        f"🔑 Access request{where}\n{who({'id': me.id, 'username': me.username, 'name': me.first_name})}",
+        approval,
     )
     if not delivered:
+        # no admin could be messaged privately: put the buttons in the group (only admins can press them)
         log.warning("Access request from %s could not be delivered to any admin", me.id)
+        try:
+            await _app.send_message(
+                chat.id, f"🔑 Access request from {groups_mod.mention(me.id, me.first_name)}: waiting for an admin.",
+                reply_markup=approval)
+        except Exception:
+            log.debug("could not post the request in the group", exc_info=True)
 
 
 async def _handle_decision(query: CallbackQuery, value: str) -> None:
@@ -172,8 +210,16 @@ async def _handle_decision(query: CallbackQuery, value: str) -> None:
     await query.answer("Approved." if approve else "Rejected.")
     await _safe_edit(query.message, f"{'✅ Approved' if approve else '❌ Rejected'} by {admin}\n"
                                     f"{users.display_name(target)} ({target})")
-    await _tell(target, "✅ Your access was approved. Send /start to begin." if approve
-                else "❌ Your access request was declined.")
+    await _announce_decision(target, approve)
+
+
+async def _announce_decision(target: int, approve: bool) -> None:
+    if approve:
+        await announce(target, "✅ {tag}, your access to DebriBot was approved. Send /start to begin.",
+                       "✅ Your access to DebriBot was approved. Use it in the official group.")
+    else:
+        await announce(target, "❌ {tag}, your access request was declined.",
+                       "❌ Your access request was declined.")
 
 
 # ---------------------------------------------------------------- views
@@ -194,6 +240,12 @@ def _limit_lines(uid: int, row: dict) -> list[str]:
 
 def user_report(uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
     row = users.get_user(uid)
+    if row is None and users.private_allowed(uid) and users.get_profile(uid):
+        prof = users.get_profile(uid)  # private-only user: no group record yet
+        row = {"id": uid, "username": prof["username"], "name": prof["name"], "role": "user",
+               "status": "none", "source": "private", "created_at": prof["seen_at"],
+               "last_seen": prof["seen_at"], "lim_active": None, "lim_daily": None,
+               "lim_size_gb": None, "lim_search": None}
     if row is None:
         return f"No user with id {uid}.", None
     st = users.user_stats(uid)
@@ -202,6 +254,8 @@ def user_report(uid: int) -> tuple[str, InlineKeyboardMarkup | None]:
     lines = [
         f"👤 {who(row)}",
         f"Role: {role} · Status: {status} · Source: {row['source']}",
+        f"Group access: {'yes' if users.is_authorized(uid) else 'no'} · "
+        f"Private chat: {'yes' if users.private_allowed(uid) else 'no'}",
         f"Joined: {when(row['created_at'])} · Last seen: {when(row['last_seen'])}",
         "",
         "Limits:", *_limit_lines(uid, row),
@@ -242,16 +296,22 @@ def panel_view() -> tuple[str, InlineKeyboardMarkup]:
         f"👥 {s['users_total']} users · {s['users_active_7d']} active in 7 days\n"
         f"⏳ {s['pending']} pending request(s)\n"
         f"⬇️ {s['active']} active download(s) · ✅ {s['completed']} completed · ❌ {s['failed']} failed\n"
-        f"🔎 {s['searches_24h']} searches in 24 h"
+        f"🔎 {s['searches_24h']} searches in 24 h\n"
+        f"💬 Private chats: {'OPEN to everybody' if users.private_open() else 'closed (admins + granted users)'}\n"
+        f"👥 {sum(1 for g in users.list_groups() if g['status'] == 'approved')} authorized group(s)"
     )
     pending = f" ({s['pending']})" if s["pending"] else ""
+    private_label = "🔒 Close private access" if users.private_open() else "🔓 Open private access"
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("👥 Users", callback_data="adm:ul"),
          InlineKeyboardButton(f"⏳ Requests{pending}", callback_data="adm:ul")],
         [InlineKeyboardButton("⬇️ Downloads", callback_data="adm:dl:0"),
          InlineKeyboardButton("📈 Stats", callback_data="adm:st")],
         [InlineKeyboardButton("🎚 Limits", callback_data="adm:lm"),
-         InlineKeyboardButton("🏠 Menu", callback_data="mn:home")],
+         InlineKeyboardButton("🛰 Indexers", callback_data="mn:indexers")],
+        [InlineKeyboardButton(private_label, callback_data="adm:po"),
+         InlineKeyboardButton("👥 Group access", callback_data="adm:gv")],
+        [InlineKeyboardButton("🏠 Menu", callback_data="mn:home")],
     ])
     return text, kb
 
@@ -276,7 +336,7 @@ def users_view() -> tuple[str, InlineKeyboardMarkup]:
         f"{'👑' if u['effective_role'] == 'admin' else icon.get(u['status'], '•')} {who(u)}"[:28],
         callback_data=f"adm:u:{u['id']}") for u in shown]
     kb.extend(btns[i:i + 2] for i in range(0, len(btns), 2))
-    lines.append("Add someone directly: /adduser ID")
+    lines.append("Add someone directly: /adduser @username or ID (also works in the group)")
     kb.append(_PANEL_BACK)
     return "\n".join(lines), InlineKeyboardMarkup(kb)
 
@@ -304,8 +364,7 @@ async def _decide_from_panel(query: CallbackQuery, approve: bool, raw: str) -> N
         await query.answer("This request was already decided.", show_alert=True)
     else:
         await query.answer("Approved." if approve else "Rejected.")
-        await _tell(target, "✅ Your access was approved. Send /start to begin." if approve
-                    else "❌ Your access request was declined.")
+        await _announce_decision(target, approve)
     text, markup = users_view()
     await _safe_edit(query.message, text, markup)
 
@@ -403,6 +462,10 @@ async def handle_callback(client, query: CallbackQuery, action: str, value: str)
     if not users.is_admin(uid):
         await query.answer("Admins only.", show_alert=True)
         return
+    if action == "adm" and groups_mod.is_group_chat(getattr(query.message, "chat", None)):
+        # the panels list other people's accounts and downloads: never in a shared chat
+        await query.answer("The admin panel only works in a private chat with the bot.", show_alert=True)
+        return
     try:
         if action == "ra":
             await _handle_decision(query, value)
@@ -412,6 +475,16 @@ async def handle_callback(client, query: CallbackQuery, action: str, value: str)
             await query.answer()
             text, markup = panel_view()
             await _safe_edit(query.message, text, markup)
+        elif verb == "po":  # toggle: private chats open to everybody / closed
+            now_open = not users.private_open()
+            users.set_private_open(now_open)
+            await query.answer("🔓 Private chats are now OPEN to everybody." if now_open
+                               else "🔒 Private chats are closed again.", show_alert=True)
+            text, markup = panel_view()
+            await _safe_edit(query.message, text, markup)
+        elif verb in ("gv", "gok", "grm", "grmy"):  # group access: list / authorize / remove (confirm)
+            import accessctl  # late import: accessctl imports this module
+            await accessctl.panel_groups(query, verb, arg)
         elif verb == "ul":
             await query.answer()
             text, markup = users_view()
@@ -478,6 +551,8 @@ async def handle_callback(client, query: CallbackQuery, action: str, value: str)
             res = users.remove_user(target, uid)
             await query.answer("Access removed." if res == "removed" else _remove_reason(res), show_alert=res != "removed")
             if res == "removed":
+                if revoke_hook is not None and not users.may_use(target):
+                    await revoke_hook(user_id=target)  # stop their running transfers right away
                 await _tell(target, "🚫 Your access to this bot was revoked.")
             text, markup = user_report(target)
             await _safe_edit(query.message, text, markup)
@@ -502,28 +577,45 @@ def _remove_reason(res: str) -> str:
 
 # ---------------------------------------------------------------- handlers
 
-def setup(app, auth, providers_getter, cancel_fn) -> None:
+PRIVATE_DISABLED = "🔒 Private access is disabled. Please return to the official group to access DebriBot."
+
+
+def setup(app, auth, providers_getter, cancel_fn, group_scope=None) -> None:
     global _app, _providers, _cancel
     _app, _providers, _cancel = app, providers_getter, cancel_fn
 
     def _is_admin(_, __, update) -> bool:
         user = update.from_user
-        return bool(user) and users.authorize(user.id, user.username, user.first_name) and users.is_admin(user.id)
+        if not user or user.is_bot:
+            return False
+        if groups_mod.is_group_chat(getattr(update, "chat", None)):
+            return users.is_admin(user.id)  # never the first-run bootstrap from a group
+        return users.authorize_private(user.id, user.username, user.first_name) and users.is_admin(user.id)
 
     admin_f = filters.create(_is_admin)
 
-    # Anyone not authorized: explain, with a Request access button when it makes sense.
+    # Private chats are closed by default (unless an admin ran /openprivate on): only admins and people
+    # an admin granted private access (/addprivate) get in. Everybody else is sent back to the group; there is no request flow here.
     @app.on_message(filters.private & ~auth)
     async def gate(_, message: Message):
         if not message.from_user:
             return
-        text, markup = _gate_message(message.from_user.id)
-        await message.reply_text(text, reply_markup=markup)
+        await message.reply_text(PRIVATE_DISABLED)
 
-    # An authorized non-admin typing an admin command gets a clear answer instead of a "send a link" hint.
+    # A user with access typing an admin command gets a clear answer instead of a "send a link" hint.
     @app.on_message(filters.command(ADMIN_COMMANDS) & filters.private & auth & ~admin_f)
     async def not_admin(_, message: Message):
         await message.reply_text("🔒 Admins only.")
+
+    # The panels show other people's data: in a group they are refused (for everybody).
+    if group_scope is not None:
+        @app.on_message(filters.command(ADMIN_COMMANDS) & group_scope & auth)
+        async def admin_panels_in_group(_, message: Message):
+            if users.is_admin(message.from_user.id):
+                await message.reply_text("🛡 Admin panels list other people's accounts, so they only work "
+                                         "in a private chat with the bot.")
+            else:
+                await message.reply_text("🔒 Admins only.")
 
     @app.on_message(filters.command("admin") & filters.private & admin_f)
     async def cmd_admin(_, message: Message):
@@ -548,33 +640,6 @@ def setup(app, auth, providers_getter, cancel_fn) -> None:
                            InlineKeyboardButton("❌ Reject", callback_data=f"ra:no:{u['id']}")])
             markup = InlineKeyboardMarkup(kb)
         await _send_chunks(message, "\n".join(lines), markup)
-
-    @app.on_message(filters.command("adduser") & filters.private & admin_f)
-    async def cmd_adduser(_, message: Message):
-        target = _parse_uid(message)
-        if target is None:
-            await message.reply_text("Usage: /adduser USER_ID")
-            return
-        res = users.add_user(target, message.from_user.id)
-        if res == "already":
-            await message.reply_text(f"{target} already has access.")
-            return
-        await message.reply_text(f"✅ {target} now has access.")
-        if not await _tell(target, "✅ You've been given access to this bot. Send /start to begin."):
-            await message.reply_text("(They haven't started the bot yet, so I couldn't notify them.)")
-
-    @app.on_message(filters.command("removeuser") & filters.private & admin_f)
-    async def cmd_removeuser(_, message: Message):
-        target = _parse_uid(message)
-        if target is None:
-            await message.reply_text("Usage: /removeuser USER_ID")
-            return
-        res = users.remove_user(target, message.from_user.id)
-        if res != "removed":
-            await message.reply_text("❌ " + _remove_reason(res))
-            return
-        await message.reply_text(f"🚫 Access removed for {target}. Their data is kept; /adduser restores access.")
-        await _tell(target, "🚫 Your access to this bot was revoked.")
 
     @app.on_message(filters.command("userinfo") & filters.private & admin_f)
     async def cmd_userinfo(_, message: Message):
@@ -617,7 +682,9 @@ def setup(app, auth, providers_getter, cancel_fn) -> None:
         text, markup = user_report(target)
         await message.reply_text("✅ Limit updated.\n\n" + text, parse_mode=PLAIN, reply_markup=markup)
 
-    @app.on_message(filters.command("usage") & filters.private & auth)
+    chat_ok = filters.private if group_scope is None else (filters.private | group_scope)
+
+    @app.on_message(filters.command("usage") & chat_ok & auth)
     async def cmd_usage(_, message: Message):
         uid = message.from_user.id
         st = users.user_stats(uid)
