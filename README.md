@@ -47,6 +47,8 @@
 | `/indexers` (admins only) | Indexer health |
 | `/queue` | Active, queued, completed and failed downloads with speed/ETA, cancel and retry |
 | `/torrents` | Manage your torrents: progress, links, restart, delete |
+| `/usage` | Your limits and usage |
+| `/adduser` · `/removeuser` · `/addprivate` · `/removeprivate` · `/openprivate` · `/approvegroup` · `/removegroup` · `/groups` (admins only) | Access control, see [Telegram groups](#telegram-groups) |
 | `/help` | Help |
 
 ## Telegram groups
@@ -106,7 +108,18 @@ docker run -d --env-file .env -p 8845:8845 -v debrid_downloads:/app/downloads de
 - Add `--build-arg INSTALL_BROWSER=true` to bundle Playwright's Chromium (~700 MB extra) for filecrypt. Note that captcha-protected folders still need a display, so on a headless VPS they won't work either way — CNL2 folders (no captcha) work fine without the browser.
 - Add `--build-arg INSTALL_YTDLP=true` to install `yt-dlp` + `ffmpeg` in the image, then set `YTDLP=true` in `.env`.
 - The `.env` file is passed at runtime and never baked into the image.
-- Group support needs no extra Docker setup: `groups.py` and `accessctl.py` are part of the image, and `GROUP_SUPPORT`, `GROUP_NATURAL_SEARCH`, `GROUP_ALLOWED_CHATS`, `GROUP_LEAVE_AFTER`, `PRIVATE_USER_IDS` and `PRIVATE_OPEN` come from `.env` (`docker-compose.yml` passes them explicitly with the defaults). After pulling these changes, rebuild the image (`docker build -t debrid-bot-base . ; docker compose up -d --build`) so the container runs the new code.
+- Group support needs no extra Docker setup: `groups.py` and `accessctl.py` are part of the image, and `GROUP_SUPPORT`, `GROUP_NATURAL_SEARCH`, `GROUP_ALLOWED_CHATS`, `GROUP_LEAVE_AFTER`, `PRIVATE_USER_IDS` and `PRIVATE_OPEN` come from `.env` (`docker-compose.yml` passes them explicitly with the defaults). After pulling these changes, rebuild so the container runs the new code (see Docker Compose below).
+
+#### Docker Compose
+
+`docker-compose.yml` runs the bot together with Prowlarr (and optional Cloudflare Tunnel / Tailscale sidecars for the Mini App, via `--profile tunnel` / `--profile tailscale`). `Dockerfile.compose` is a thin layer over the project image `debrid-bot-base` that adds the Linux `cloudflared` binary, so build the base image first:
+
+```bash
+docker build -t debrid-bot-base .
+docker compose up -d --build
+```
+
+The compose file reuses your `.env`, `data/`, `downloads/` and `session/` folders (so the Telegram session survives rebuilds) and overrides only host-specific values such as `PROWLARR_URL`.
 
 ## Project layout
 
@@ -122,7 +135,7 @@ scoped.py          # per-user view of the shared debrid account (ownership check
 adminbot.py        # access-request flow, admin commands, /usage
 groups.py          # Telegram groups: natural-search filter, message ownership, throttles
 accessctl.py       # admin access control: /adduser /approvegroup ..., @username resolution, group join/leave
-tests/             # test_multiuser.py, test_groups.py, test_access.py (python tests/test_access.py)
+tests/             # test_categories.py, test_changes.py, test_multiuser.py, test_groups.py, test_access.py (run each with python tests/<name>.py)
 settings.py        # per-user preferences
 health.py          # indexer health
 tmdb.py            # optional TMDB identification
@@ -173,7 +186,7 @@ Telegram user ──► main.py (Pyrogram/Kurigram handlers)
 
 GitHub (`main` branch) is the source of truth.
 
-1. Make changes locally and run the tests: `python tests/test_categories.py`, `python tests/test_changes.py`, `python tests/test_multiuser.py` (inside the virtualenv).
+1. Make changes locally and run the tests: `python tests/test_categories.py`, `python tests/test_changes.py`, `python tests/test_multiuser.py`, `python tests/test_groups.py`, `python tests/test_access.py` (inside the virtualenv).
 2. Commit with a descriptive message (what changed and why).
 3. Push to `origin main` once the change is complete and tested.
 4. Never commit `.env`, API keys, Telegram tokens, `*.session` files, databases, `data/`, logs or downloads. `.gitignore` covers these; check `git status` before every commit.
