@@ -5,8 +5,7 @@ list of TorrentResult. `search_all` runs the enabled ones concurrently, tolerate
 individual failures/timeouts, merges duplicates by info-hash and sorts by seeders.
 
 Sources: knaben (meta-search over many trackers), apibay (The Pirate Bay),
-nyaa (anime), yts (movies), torznab (any Torznab endpoint) and prowlarr (native
-Prowlarr JSON API, all configured indexers).
+nyaa (anime), yts (movies), and the hosted APIs torrentio (movies, series, anime), torrentclaw and tsp.
 """
 
 import asyncio
@@ -15,7 +14,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from urllib.parse import quote, urlencode, urljoin
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
@@ -25,8 +24,6 @@ import release as release_mod
 log = logging.getLogger("bot.search")
 
 SEARCH_TIMEOUT = 15  # seconds for the whole search; slow sources are dropped
-TORZNAB_TIMEOUT = 45  # Jackett "all indexers" queries can take 20s+
-PROWLARR_TIMEOUT = 30  # Prowlarr queries every indexer; slow ones can take a while
 USER_AGENT = "Mozilla/5.0 (compatible; DebridBot/1.0)"
 TRACKERS = (
     "udp://tracker.opentrackr.org:1337/announce",
@@ -36,7 +33,8 @@ TRACKERS = (
     "udp://exodus.desync.com:6969/announce",
     "udp://tracker.dler.org:6969/announce",
 )
-ALL_SOURCES = ("knaben", "apibay", "nyaa", "yts", "torznab", "prowlarr")
+TORRENTIO_TIMEOUT = 20  # IMDb lookup (Cinemeta) + Torrentio scrape
+ALL_SOURCES = ("knaben", "apibay", "nyaa", "yts", "torrentio", "torrentclaw", "tsp")
 DEFAULT_SOURCES = ("knaben", "apibay")
 
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -58,9 +56,8 @@ class TorrentResult:
     magnet: str | None = None
     torrent_url: str | None = None  # .torrent download when no magnet is available
     published: str | None = None  # publication date as reported by the source (ISO 8601)
-    via_prowlarr: bool = False  # torrent_url is a Prowlarr proxy link (see resolve_prowlarr)
     cached: bool | None = None  # set by the debrid cache check (None = unknown)
-    category_ids: tuple[int, ...] = ()  # Newznab category ids when the source has them
+    category_ids: tuple[int, ...] = ()  # category ids when the source has them
     # filled by release.rank(): score, quality-only score, label like "1080p WEB-DL HEVC",
     # group key for similar releases, Recommended flag and the one-line reason
     score: float = 0.0
@@ -167,12 +164,23 @@ async def search_knaben(session, query, limit, cfg, category=None) -> list[Torre
 async def search_apibay(session, query, limit, cfg, category=None) -> list[TorrentResult]:
     """The Pirate Bay JSON API."""
     base = (cfg.apibay_url or "https://apibay.org").rstrip("/")
-    async with await _get(session, f"{base}/q.php?{urlencode({'q': query, 'cat': 0})}") as resp:
-        if resp.status >= 400:
-            raise SearchError(f"HTTP {resp.status}")
-        data = await resp.json(content_type=None)
+
+    async def fetch(cat: int) -> list:
+        async with await _get(session, f"{base}/q.php?{urlencode({'q': query, 'cat': cat})}") as resp:
+            if resp.status >= 400:
+                raise SearchError(f"HTTP {resp.status}")
+            data = await resp.json(content_type=None)
+        return data if isinstance(data, list) else []
+
+    if category == "Books":  # 601 e-books, 602 comics, 102 audiobooks
+        pages = await asyncio.gather(fetch(601), fetch(602), fetch(102), return_exceptions=True)
+        if all(isinstance(p, Exception) for p in pages):
+            raise pages[0]
+        rows = [h for p in pages if not isinstance(p, Exception) for h in p]
+    else:
+        rows = await fetch(0)
     results = []
-    for hit in data if isinstance(data, list) else []:
+    for hit in rows:
         item = _make(
             hit.get("name") or "",
             "The Pirate Bay",
@@ -180,6 +188,7 @@ async def search_apibay(session, query, limit, cfg, category=None) -> list[Torre
             seeders=_int(hit.get("seeders")),
             leechers=_int(hit.get("leechers")),
             size=_int(hit.get("size")) or None,
+            category_ids=(7000,) if category == "Books" else (),
         )
         if item:
             results.append(item)
@@ -239,172 +248,197 @@ async def search_yts(session, query, limit, cfg, category=None) -> list[TorrentR
     return results
 
 
-async def search_torznab(session, query, limit, cfg, category=None) -> list[TorrentResult]:
-    """Any Torznab endpoint (Prowlarr, Jackett…)."""
-    if not cfg.torznab_url:
-        raise SearchError("TORZNAB_URL is not set")
-    params = {"t": "search", "q": query, "limit": limit}
-    if category in release_mod.PROWLARR_CATEGORIES:
-        params["cat"] = ",".join(str(c) for c in release_mod.PROWLARR_CATEGORIES[category])
-    if cfg.torznab_key:
-        params["apikey"] = cfg.torznab_key
-    async with await _get(
-        session, cfg.torznab_url, params=params, timeout=TORZNAB_TIMEOUT - 2
-    ) as resp:
+_EPISODE_RE = re.compile(r"\bS(\d{1,2})\s?E(\d{1,3})\b|\b(\d{1,2})x(\d{1,3})\b", re.I)
+_IMDB_RE = re.compile(r"\btt\d{6,10}\b")
+CINEMETA = "https://v3-cinemeta.strem.io"
+
+
+_ANIME_EP_RE = re.compile(r"(?:\s-\s|\sEP?\.?\s?|\s)(\d{1,4})$", re.I)
+KITSU = "https://kitsu.io/api/edge"
+
+
+async def _kitsu_lookup(session, text: str, episode: int | None) -> tuple[str, str] | None:
+    """Anime title -> ("anime", "kitsu:<id>:<episode>") via the Kitsu API (no key needed).
+
+    Torrentio indexes anime by Kitsu id. Without an episode number episode 1 is used
+    (movies/specials need none).
+    """
+    url = f"{KITSU}/anime?{urlencode({'filter[text]': text, 'page[limit]': 1, 'fields[anime]': 'subtype'})}"
+    async with await _get(session, url, timeout=6, headers={"Accept": "application/vnd.api+json"}) as resp:
+        if resp.status >= 400:
+            raise SearchError(f"Kitsu lookup failed (HTTP {resp.status})")
+        data = await resp.json(content_type=None)
+    rows = data.get("data") or []
+    if not rows:
+        return None
+    kitsu_id = rows[0]["id"]
+    if (rows[0].get("attributes", {}).get("subtype") or "") in ("movie", "special"):
+        return "anime", f"kitsu:{kitsu_id}"
+    return "anime", f"kitsu:{kitsu_id}:{episode or 1}"
+
+
+async def _stremio_lookup(session, query: str, category=None) -> tuple[str, str] | None:
+    """Free-text query -> (Stremio stream type, Stremio id), no API keys.
+
+    Movies / series via Cinemeta (IMDb ids): "Movie 2010", "Show S02E05".
+    Anime via Kitsu: "Frieren S01E05", "One Piece - 1000", "Frieren ep 5". With the Anime
+    category Kitsu is tried first; otherwise it is the fallback when Cinemeta finds nothing.
+    """
+    episode = _EPISODE_RE.search(query)
+    imdb = _IMDB_RE.search(query)
+    suffix = ""
+    if episode:
+        season = episode.group(1) or episode.group(3)
+        number = episode.group(2) or episode.group(4)
+        suffix = f":{int(season)}:{int(number)}"
+    kind = "series" if episode else "movie"
+    if imdb:
+        return kind, imdb.group(0) + suffix
+    text = _IMDB_RE.sub("", _EPISODE_RE.sub("", query)).strip()
+    if not text:
+        return None
+    anime_ep = None
+    anime_text = text
+    if episode:
+        anime_ep = int(episode.group(2) or episode.group(4))
+    else:
+        tail = _ANIME_EP_RE.search(text)
+        if tail and len(text) > tail.end() - tail.start() + 2:
+            anime_ep = int(tail.group(1))
+            anime_text = text[: tail.start()].strip()
+    if category == "Anime":
+        found = await _kitsu_lookup(session, anime_text, anime_ep)
+        if found:
+            return found
+    text = re.sub(r"\s+(19|20)\d{2}$", "", text).strip()  # trailing year confuses the search
+    url = f"{CINEMETA}/catalog/{kind}/top/search={quote(text, safe='')}.json"
+    async with await _get(session, url, timeout=6) as resp:
+        if resp.status >= 400:
+            raise SearchError(f"IMDb lookup failed (HTTP {resp.status})")
+        data = await resp.json(content_type=None)
+    for meta in data.get("metas") or []:
+        if str(meta.get("imdb_id") or meta.get("id") or "").startswith("tt"):
+            return kind, (meta.get("imdb_id") or meta["id"]) + suffix
+    if category != "Anime":
+        return await _kitsu_lookup(session, anime_text, anime_ep)
+    return None
+
+
+async def search_torrentio(session, query, limit, cfg, category=None) -> list[TorrentResult]:
+    """Torrentio (Stremio addon). Needs an IMDb id, so the title is resolved through Cinemeta.
+
+    Movies by title, series episodes as "Show S01E02", anime episodes as "Title - 05".
+    """
+    found = await _stremio_lookup(session, query, category)
+    if not found:
+        raise SearchError("no match (Torrentio needs a movie title, 'Show S01E02' or an anime like 'Frieren - 05')")
+    kind, stremio_id = found
+    base = (cfg.torrentio_url or "https://torrentio.strem.fun").rstrip("/")
+    url = f"{base}/stream/{kind}/{quote(stremio_id, safe=':')}.json"
+    async with await _get(session, url, timeout=TORRENTIO_TIMEOUT - 8) as resp:
         if resp.status >= 400:
             raise SearchError(f"HTTP {resp.status}")
-        text = await resp.text()
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as exc:
-        raise SearchError(f"invalid XML: {exc}") from exc
+        data = await resp.json(content_type=None)
     results = []
-    for node in root.iter("item"):
-        attrs = {}
-        for el in node:
-            if el.tag.endswith("}attr") and el.get("name"):
-                attrs.setdefault(el.get("name"), el.get("value"))
-        link = node.findtext("link") or ""
-        enclosure = node.find("enclosure")
-        torrent_url = enclosure.get("url") if enclosure is not None else link
-        magnet = attrs.get("magneturl") or (link if link.startswith("magnet:") else None)
-        if torrent_url and torrent_url.startswith("magnet:"):
-            magnet, torrent_url = magnet or torrent_url, None
+    for stream in data.get("streams") or []:
+        lines = (stream.get("title") or "").split("\n")
+        title = lines[0].strip()
+        meta = " ".join(lines[1:])
+        seeders = re.search(r"👤\s*(\d+)", meta)
+        size = re.search(r"💾\s*([\d.]+\s*[KMGT]?i?B)", meta, re.I)
+        tracker = re.search(r"⚙️\s*([^\n🇦-🇿]+)", meta)
         item = _make(
-            node.findtext("title") or "",
-            node.findtext("jackettindexer") or node.findtext("prowlarrindexer") or "Torznab",
-            info_hash=attrs.get("infohash"),
-            magnet=magnet,
-            seeders=_int(attrs.get("seeders")),
-            leechers=_int(attrs.get("peers")) - _int(attrs.get("seeders")),
-            size=_int(attrs.get("size") or node.findtext("size")) or None,
-            torrent_url=torrent_url if torrent_url and not magnet else None,
+            title or stream.get("behaviorHints", {}).get("filename") or "",
+            f"Torrentio/{tracker.group(1).strip()}" if tracker else "Torrentio",
+            info_hash=stream.get("infoHash"),
+            seeders=_int(seeders.group(1)) if seeders else 0,
+            size=_parse_size(size.group(1)) if size else None,
         )
         if item:
-            item.leechers = max(0, item.leechers)
             results.append(item)
-    return results
+    results.sort(key=lambda r: r.seeders, reverse=True)
+    return results[:limit]
 
 
-async def search_prowlarr(session, query, limit, cfg, category=None) -> list[TorrentResult]:
-    """Native Prowlarr API: GET /api/v1/search, JSON, X-Api-Key header.
-
-    Prowlarr runs on the user's machine (localhost), so this uses its own session
-    that never goes through DEBRID_PROXY.
-    """
-    if not (cfg.prowlarr_url and cfg.prowlarr_key):
-        raise SearchError("PROWLARR_URL / PROWLARR_API_KEY is not set")
-    url = cfg.prowlarr_url.rstrip("/") + "/api/v1/search"
-    params = [("query", query), ("type", "search"), ("limit", limit)]
-    params += [("categories", c) for c in release_mod.PROWLARR_CATEGORIES.get(category, [])]
-    timeout = aiohttp.ClientTimeout(total=PROWLARR_TIMEOUT - 2)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as own:
-            async with own.get(
-                url, params=params, headers={"X-Api-Key": cfg.prowlarr_key}
-            ) as resp:
-                if resp.status in (401, 403):
-                    raise SearchError("authentication failed (check PROWLARR_API_KEY)")
-                if resp.status >= 400:
-                    raise SearchError(f"HTTP {resp.status}")
-                data = await resp.json(content_type=None)
-    except aiohttp.ClientConnectorError as exc:
-        raise SearchError("cannot connect (is Prowlarr running?)") from exc
-    except asyncio.TimeoutError as exc:
-        raise SearchError("timed out") from exc
-    if not isinstance(data, list):
-        raise SearchError("unexpected response")
-    return parse_prowlarr(data)
-
-
-def _category_ids(categories) -> tuple[int, ...]:
-    ids = []
-    for cat in categories if isinstance(categories, list) else []:
-        if isinstance(cat, dict) and isinstance(cat.get("id"), int):
-            ids.append(cat["id"])
-    return tuple(ids)
-
-
-def parse_prowlarr(data: list) -> list[TorrentResult]:
-    """Normalise Prowlarr's JSON search results; tolerant of missing fields."""
+async def search_torrentclaw(session, query, limit, cfg, category=None) -> list[TorrentResult]:
+    """TorrentClaw JSON API. Info hashes / magnets need a (free) API key."""
+    if not cfg.torrentclaw_key:
+        raise SearchError("TORRENTCLAW_API_KEY is not set (free key at torrentclaw.com/register)")
+    base = (cfg.torrentclaw_url or "https://torrentclaw.com").rstrip("/")
+    async with await _get(
+        session,
+        f"{base}/api/v1/search?{urlencode({'q': query})}",
+        headers={"Authorization": f"Bearer {cfg.torrentclaw_key}"},
+    ) as resp:
+        if resp.status in (401, 403):
+            raise SearchError("authentication failed (check TORRENTCLAW_API_KEY)")
+        if resp.status >= 400:
+            raise SearchError(f"HTTP {resp.status}")
+        data = await resp.json(content_type=None)
     results = []
-    for entry in data:
-        if not isinstance(entry, dict):
-            continue
-        if (entry.get("protocol") or "torrent").lower() != "torrent":
-            continue  # usenet results are useless for a torrent debrid
-        title = (entry.get("title") or "").strip()
-        if not title:
-            continue
-        magnet_field = entry.get("magnetUrl") or ""
-        download = entry.get("downloadUrl") or ""
-        # Prowlarr's magnetUrl/downloadUrl are often local proxy links (they contain the
-        # API key), not real magnets. Only a "magnet:" value is used as a magnet.
-        real_magnet = magnet_field if magnet_field.startswith("magnet:") else None
-        if not real_magnet and download.startswith("magnet:"):
-            real_magnet = download
-        proxy_url = next(
-            (u for u in (download, magnet_field) if u.startswith(("http://", "https://"))), None
-        )
+    for movie in data.get("results") or []:
+        for tor in movie.get("torrents") or []:
+            src = str(tor.get("source") or "")
+            item = _make(
+                tor.get("rawTitle") or movie.get("title") or "",
+                f"TorrentClaw/{src.split(':')[-1]}" if src else "TorrentClaw",
+                info_hash=tor.get("infoHash") or tor.get("info_hash") or tor.get("hash"),
+                magnet=tor.get("magnetUrl") or tor.get("magnet"),
+                seeders=_int(tor.get("seeders")),
+                leechers=_int(tor.get("leechers")),
+                size=_int(tor.get("sizeBytes")) or None,
+                published=tor.get("uploadedAt"),
+            )
+            if item:
+                results.append(item)
+    results.sort(key=lambda r: r.seeders, reverse=True)
+    return results[:limit]
+
+
+async def search_tsp(session, query, limit, cfg, category=None) -> list[TorrentResult]:
+    """TSP Search (tspsearch.dev): one request to many public indexes, already merged."""
+    if not cfg.tsp_key:
+        raise SearchError("TSP_API_KEY is not set (copy the key from tspsearch.dev)")
+    base = (cfg.tsp_url or "https://api.tspsearch.dev").rstrip("/")
+    params = {"q": query, "limit": limit}
+    if category == "Books":
+        params["cat"] = "document"
+    async with await _get(
+        session,
+        f"{base}/api/v1/search?{urlencode(params)}",
+        headers={"X-Api-Key": cfg.tsp_key},
+    ) as resp:
+        if resp.status in (401, 403):
+            raise SearchError("authentication failed (check TSP_API_KEY)")
+        if resp.status >= 400:
+            raise SearchError(f"HTTP {resp.status}")
+        data = await resp.json(content_type=None)
+    results = []
+    for hit in data.get("torrents") or []:
         item = _make(
-            title,
-            entry.get("indexer") or "Prowlarr",
-            info_hash=entry.get("infoHash"),
-            magnet=real_magnet,
-            seeders=_int(entry.get("seeders")),
-            leechers=_int(entry.get("leechers")),
-            size=_int(entry.get("size")) or None,
-            torrent_url=proxy_url,
-            published=entry.get("publishDate"),
-            via_prowlarr=bool(proxy_url),
-            category_ids=_category_ids(entry.get("categories")),
+            hit.get("name") or "",
+            "TSP",
+            info_hash=hit.get("infohash"),
+            magnet=hit.get("magnet"),
+            seeders=_int(hit.get("seeders")),
+            leechers=_int(hit.get("leechers")),
+            size=_int(hit.get("size_bytes")) or None,
+            published=hit.get("first_seen"),
+            category_ids=(7000,) if category == "Books" else (),
         )
-        if not item:
-            continue
-        if item.magnet:  # a magnet is all we need; never keep the keyed proxy link around
-            item.torrent_url, item.via_prowlarr = None, False
-        results.append(item)
-    return results
-
-
-async def resolve_prowlarr(item: TorrentResult, cfg) -> tuple[str | None, bytes | None]:
-    """Turn a Prowlarr proxy link into a magnet (redirect) or .torrent bytes.
-
-    Done server-side so the keyed localhost URL never reaches Telegram or the debrid.
-    """
-    if not item.torrent_url:
-        raise SearchError("no download link for this result")
-    timeout = aiohttp.ClientTimeout(total=20)
-    url = item.torrent_url
-    async with aiohttp.ClientSession(timeout=timeout) as own:
-        for _ in range(5):
-            async with own.get(
-                url, headers={"X-Api-Key": cfg.prowlarr_key or ""}, allow_redirects=False
-            ) as resp:
-                location = resp.headers.get("Location", "")
-                if 300 <= resp.status < 400 and location:
-                    if location.startswith("magnet:"):
-                        return location, None
-                    url = urljoin(url, location)
-                    continue
-                if resp.status >= 400:
-                    raise SearchError(f"Prowlarr download failed (HTTP {resp.status})")
-                raw = await resp.read()
-                if raw.startswith(b"magnet:"):
-                    return raw.decode("utf-8", "ignore").strip(), None
-                if not raw.startswith(b"d"):  # bencoded dict = valid .torrent
-                    raise SearchError("Prowlarr did not return a torrent file")
-                return None, raw
-    raise SearchError("too many redirects")
+        if item:
+            results.append(item)
+    return results[:limit]
 
 
 _SOURCES = {
+    "tsp": search_tsp,
+    "torrentio": search_torrentio,
+    "torrentclaw": search_torrentclaw,
     "knaben": search_knaben,
     "apibay": search_apibay,
     "nyaa": search_nyaa,
     "yts": search_yts,
-    "torznab": search_torznab,
-    "prowlarr": search_prowlarr,
 }
 
 
@@ -432,36 +466,6 @@ def merge_near_duplicates(results: list[TorrentResult]) -> list[TorrentResult]:
     return out
 
 
-async def prowlarr_failing_indexers(cfg) -> dict[str, str]:
-    """Indexers Prowlarr has temporarily disabled after failures ({name: reason}). Best effort."""
-    if not (cfg.prowlarr_url and cfg.prowlarr_key):
-        return {}
-    base = cfg.prowlarr_url.rstrip("/") + "/api/v1"
-    headers = {"X-Api-Key": cfg.prowlarr_key}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as own:
-            async with own.get(base + "/indexerstatus", headers=headers) as resp:
-                statuses = await resp.json(content_type=None) if resp.status == 200 else []
-            if not statuses:
-                return {}
-            async with own.get(base + "/indexer", headers=headers) as resp:
-                names = {i["id"]: i["name"] for i in await resp.json(content_type=None)}
-    except Exception:
-        return {}
-    from datetime import datetime, timezone
-    now = datetime.now(timezone.utc)
-    failing = {}
-    for st in statuses:
-        till = st.get("disabledTill")
-        try:
-            active = bool(till) and datetime.fromisoformat(till.replace("Z", "+00:00")) > now
-        except ValueError:
-            active = False
-        if active and st.get("indexerId") in names:
-            failing[names[st["indexerId"]]] = "temporarily disabled"
-    return failing
-
-
 async def _timed(name: str, coro):
     """Run one source and remember how it went (for /indexers)."""
     started = time.monotonic()
@@ -484,20 +488,19 @@ async def search_all(
             names = [n for n in names if n != "nyaa"]
         if category != "Movies":
             names = [n for n in names if n != "yts"]
+        if category == "Books":  # video-only sources
+            names = [n for n in names if n not in ("torrentio", "torrentclaw")]
     tasks = {
         asyncio.create_task(_timed(name, _SOURCES[name](session, query, limit, cfg, category))): name
         for name in names
     }
-    health = asyncio.create_task(prowlarr_failing_indexers(cfg)) if "prowlarr" in names else None
     errors: dict[str, str] = {}
     merged: dict[str, TorrentResult] = {}
     extras: list[TorrentResult] = []  # results without info-hash (.torrent URL only)
 
     wait = SEARCH_TIMEOUT
-    if "torznab" in names:
-        wait = max(wait, TORZNAB_TIMEOUT)
-    if "prowlarr" in names:
-        wait = max(wait, PROWLARR_TIMEOUT)
+    if "torrentio" in names:
+        wait = max(wait, TORRENTIO_TIMEOUT)
     done, pending = await asyncio.wait(tasks, timeout=wait)
     for task in pending:
         task.cancel()
@@ -531,12 +534,6 @@ async def search_all(
                     current.seeders, current.leechers = item.seeders, item.leechers
                 current.size = current.size or item.size
                 current.published = current.published or item.published
-    if health is not None:
-        if health.done():
-            for name, why in health.result().items():
-                errors[f"Prowlarr/{name}"] = why
-        else:
-            health.cancel()
     results = [r for r in list(merged.values()) + extras if release_mod.matches_category(r, category)]
     results.sort(key=lambda r: (r.seeders, r.size or 0), reverse=True)
     health_mod.record_seen({src for r in results for src in r.source.split(", ")})

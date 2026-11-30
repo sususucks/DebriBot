@@ -30,23 +30,21 @@ class Config:
     link_proxy_url: str | None
     host_rules: tuple[tuple[str, str], ...]
     failover: bool
-    ytdlp: bool
-    ytdlp_format: str
-    # re-encode yt-dlp videos to H.264+AAC (QuickTime / Mac); enabled by default
-    ytdlp_reencode_h264: bool
     dripfiles: bool
     # message/description template on DripFiles; placeholders: {filename} {host} {size}
     dripfiles_message: str
-    # /search: sources enabled (knaben, apibay, nyaa, yts, torznab, prowlarr); empty = command disabled
+    # /search: sources enabled (knaben, apibay, nyaa, yts, torrentio, torrentclaw, tsp); empty = command disabled
     search_sources: tuple[str, ...]
     apibay_url: str | None
     nyaa_url: str | None
     yts_url: str | None
-    torznab_url: str | None
-    torznab_key: str | None
-    prowlarr_url: str | None
-    prowlarr_key: str | None
+    torrentio_url: str | None
+    torrentclaw_url: str | None
+    torrentclaw_key: str | None
+    tsp_url: str | None
+    tsp_key: str | None
     # Mini App for /search: public https URL, or WEBAPP_TUNNEL=true for a Cloudflare quick tunnel
+    webapp_enabled: bool  # master switch (WEBAPP_ENABLED, default off): results are shown in chat only
     webapp_url: str | None
     webapp_port: int
     webapp_host: str  # bind address; 0.0.0.0 inside Docker so the cloudflared container can reach it
@@ -156,7 +154,7 @@ def load_config() -> Config:
             f"(received: {proxy.split('://')[0]}://...)"
         )
 
-    # SEARCH_SOURCES=knaben,apibay,nyaa,yts,torznab  (TORZNAB_URL set => torznab is added)
+    # SEARCH_SOURCES=knaben,apibay,nyaa,yts,torrentio,torrentclaw,tsp
     from torrentsearch import ALL_SOURCES, DEFAULT_SOURCES
 
     raw_sources = _env("SEARCH_SOURCES")
@@ -172,15 +170,12 @@ def load_config() -> Config:
                 f"SEARCH_SOURCES: unknown source(s) {', '.join(unknown)} "
                 f"(valid: {', '.join(ALL_SOURCES)}, or 'none')"
             )
-    if _env("TORZNAB_URL") and raw_sources is None:
-        sources.append("torznab")
-    # PROWLARR_URL + PROWLARR_API_KEY => native Prowlarr search (/api/v1/search)
-    if _env("PROWLARR_URL") and raw_sources is None:
-        sources.append("prowlarr")
-    if "prowlarr" in sources and not (_env("PROWLARR_URL") and _env("PROWLARR_API_KEY")):
-        raise SystemExit("SEARCH_SOURCES includes prowlarr but PROWLARR_URL / PROWLARR_API_KEY is not set")
-    if "torznab" in sources and not _env("TORZNAB_URL"):
-        raise SystemExit("SEARCH_SOURCES includes torznab but TORZNAB_URL is not set")
+        # Keyed providers are added automatically once their key is set (Torrentio needs no key: opt in)
+    for name, env in (("torrentclaw", "TORRENTCLAW_API_KEY"), ("tsp", "TSP_API_KEY")):
+        if _env(env) and raw_sources is None:
+            sources.append(name)
+        if name in sources and not _env(env):
+            raise SystemExit(f"SEARCH_SOURCES includes {name} but {env} is not set")
 
     from release import parse_weights
 
@@ -212,12 +207,6 @@ def load_config() -> Config:
         link_proxy_url=_env("LINK_PROXY_URL"),
         host_rules=tuple(rules),
         failover=(_env("FAILOVER") or "true").lower() in ("1", "true", "yes"),
-        # Optional: yt-dlp fallback for YouTube, Vimeo, etc. (pip install yt-dlp)
-        ytdlp=(_env("YTDLP") or "").lower() in ("1", "true", "yes"),
-        ytdlp_format=_env("YTDLP_FORMAT") or "bv*+ba/b",
-        # Default true: after downloading, re-encodes to H.264+AAC if needed (ffmpeg).
-        ytdlp_reencode_h264=(_env("YTDLP_REENCODE_H264") or "true").lower()
-        in ("1", "true", "yes"),
         # Upload to DripFiles (free API, no key). Enabled by default.
         dripfiles=(_env("DRIPFILES") or "true").lower() in ("1", "true", "yes"),
         dripfiles_message=_env("DRIPFILES_MESSAGE")
@@ -226,10 +215,12 @@ def load_config() -> Config:
         apibay_url=_env("APIBAY_URL"),
         nyaa_url=_env("NYAA_URL"),
         yts_url=_env("YTS_URL"),
-        torznab_url=_env("TORZNAB_URL"),
-        torznab_key=_env("TORZNAB_API_KEY"),
-        prowlarr_url=_env("PROWLARR_URL"),
-        prowlarr_key=_env("PROWLARR_API_KEY"),
+        torrentio_url=_env("TORRENTIO_URL"),
+        torrentclaw_url=_env("TORRENTCLAW_URL"),
+        torrentclaw_key=_env("TORRENTCLAW_API_KEY"),
+        tsp_url=_env("TSP_URL"),
+        tsp_key=_env("TSP_API_KEY"),
+        webapp_enabled=(_env("WEBAPP_ENABLED") or "").lower() in ("1", "true", "yes"),
         webapp_url=(_env("WEBAPP_URL") or "").rstrip("/") or None,
         webapp_port=int(_env("WEBAPP_PORT") or 8850),
         webapp_host=_env("WEBAPP_HOST") or "127.0.0.1",

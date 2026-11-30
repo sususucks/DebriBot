@@ -60,7 +60,6 @@ import adminbot
 import groups as groups_mod
 import webapp as webapp_mod
 import torrentsearch as search_mod
-import ytdlp as ytdlp_mod
 
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
@@ -93,8 +92,6 @@ webapp_base_url: str | None = None  # public https URL of the Mini App (None = d
 providers: dict[str, DebridProvider] = {}
 user_service: dict[int, str] = {}
 pending: dict[str, tuple[UnrestrictedLink, str]] = {}
-# token -> MediaProbe (yt-dlp quality menu, utube-bot style)
-pending_ytdlp: dict[str, ytdlp_mod.MediaProbe] = {}
 # token -> AdStreamProbe (AllDebrid streaming quality menu)
 pending_ad_streams: dict[str, AdStreamProbe] = {}
 # token -> TorrentPicker (file selection for a torrent)
@@ -115,13 +112,6 @@ last_group: dict[int, tuple[int, int]] = {}
 progress_markup: dict[tuple[int, int], InlineKeyboardMarkup] = {}  # progress message -> its Cancel button
 pending_owner: dict[str, int] = {}  # link token -> user whose torrent produced it (when known)
 cancelled_torrents: set[tuple[str, str]] = set()  # (service, id) the user cancelled: monitors stop quietly
-
-# Sites where yt-dlp goes first (if YTDLP=true), before debrid
-_YTDLP_FIRST_HOST_SUFFIXES = (
-    "instagram.com",
-    "instagr.am",
-    "cdninstagram.com",
-)
 
 # asyncio only keeps weak references to tasks: without this the GC can
 # kill a running monitor_torrent/transfer and the message freezes
@@ -152,7 +142,6 @@ _SKIP_VIDEO_RE = re.compile(
 )
 DIRECT_PROVIDER = "Direct"
 DRIPFILES_PROVIDER = "DripFiles"
-YTDLP_PROVIDER = ytdlp_mod.PROVIDER_NAME
 # services downloaded with the normal session, not through the debrid proxy
 LOCAL_PROVIDERS = (DIRECT_PROVIDER, DRIPFILES_PROVIDER)
 DIRECT_USER_AGENT = (
@@ -639,39 +628,21 @@ async def probe_raw_file(session: aiohttp.ClientSession, url: str) -> Unrestrict
     return UnrestrictedLink(url=final_url, filename=filename, host=host, size=size)
 
 
-def prefers_ytdlp_first(url: str) -> bool:
-    """Sitios multimedia reconocidos: yt-dlp antes que debrid."""
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
-    if not host:
-        return False
-    for suffix in _YTDLP_FIRST_HOST_SUFFIXES:
-        if host == suffix or host.endswith("." + suffix):
-            return True
-    return ytdlp_mod.supports_url(url)
-
-
 async def resolve_link(
     user_id: int,
     url: str,
     *,
-    allow_ytdlp: bool = True,
     auto_pick_stream: bool | None = None,
 ) -> tuple[UnrestrictedLink, str]:
-    """Default order: debrid → direct file → yt-dlp.
+    """Default order: debrid → direct file.
 
-    For sites recognized by a specific yt-dlp extractor, if
-    YTDLP=true and allow_ytdlp, yt-dlp goes **before** debrid. The
-    generic one stays as a fallback so hosters aren't delayed.
-
-    For single messages allow_ytdlp=False is used, then the quality menu.
-    For batches (paste/filecrypt) allow_ytdlp=True is kept with the default quality.
     auto_pick_stream: AllDebrid streaming picks the best quality without a menu
-    (default same as allow_ytdlp).
+    (default True; the single-message flow passes False to show the menu).
     """
     url = normalize_mirrors(url)
     errors: list[str] = []
     if auto_pick_stream is None:
-        auto_pick_stream = allow_ytdlp
+        auto_pick_stream = True
 
     # DripFiles share: per-file links come from its public page
     if dripfiles_mod.is_share_url(url):
@@ -689,15 +660,6 @@ async def resolve_link(
                 "💧 DripFiles: " + ("\n".join(drip_errors) or "share has no files")
             )
         return links[0], DRIPFILES_PROVIDER
-
-    # YouTube, Vimeo, Instagram, etc.: yt-dlp primero
-    if allow_ytdlp and cfg.ytdlp and prefers_ytdlp_first(url):
-        try:
-            link = await ytdlp_mod.extract(url, cfg.ytdlp_format)
-            return link, YTDLP_PROVIDER
-        except ytdlp_mod.YtDlpError as ytdlp_exc:
-            log.info("yt-dlp (preferred) could not extract %s: %s", url, ytdlp_exc)
-            errors.append(f"🎬 yt-dlp: {ytdlp_exc}")
 
     if providers:
         try:
@@ -717,17 +679,6 @@ async def resolve_link(
     except DirectDownloadError as direct_exc:
         log.info("Direct download not valid for %s: %s", url, direct_exc)
         errors.append(f"⬇️ Direct: {direct_exc}")
-
-    if allow_ytdlp and cfg.ytdlp and not prefers_ytdlp_first(url):
-        try:
-            link = await ytdlp_mod.extract(url, cfg.ytdlp_format)
-            return link, YTDLP_PROVIDER
-        except ytdlp_mod.YtDlpError as ytdlp_exc:
-            log.info("yt-dlp could not extract %s: %s", url, ytdlp_exc)
-            errors.append(f"🎬 yt-dlp: {ytdlp_exc}")
-    elif allow_ytdlp and cfg.ytdlp and prefers_ytdlp_first(url):
-        # already tried at the start; don't repeat
-        pass
 
     raise DebridError("\n\n".join(errors) if errors else "Could not resolve the link")
 
@@ -777,22 +728,6 @@ def public_url(link: UnrestrictedLink) -> str:
     # with LINK_PROXY the user gets a bot URL, not the debrid's,
     # so the debrid only sees downloads from the server's IP
     if link_proxy:
-        if link.via == "ytdlp":
-
-            async def resolve_ytdlp_target() -> RelayTarget:
-                target = await ytdlp_mod.stream_target(
-                    link.url, ytdlp_format(link)
-                )
-                return RelayTarget(target.url, target.headers)
-
-            return link_proxy.register(
-                link,
-                resolver=resolve_ytdlp_target,
-                session=http,
-                # Avoids repeating the extraction for HEAD + GET and Range
-                # concurrent requests; a later resume gets a new URL.
-                resolve_ttl=60,
-            )
         return link_proxy.register(link)
     return link.url
 
@@ -801,17 +736,6 @@ def describe(link: UnrestrictedLink, provider_name: str) -> str:
     lines = [f"📄 **File:** {link.filename}", f"🌐 **Host:** {link.host}"]
     if link.size:
         lines.append(f"📦 **Size:** {human_size(link.size)}")
-    if link.format_selector and provider_name == YTDLP_PROVIDER:
-        # show something readable if it's a specific height
-        sel = link.format_selector
-        if "height=" in sel:
-            m = re.search(r"height=(\d+)", sel)
-            if m:
-                lines.append(f"📺 **Quality:** {m.group(1)}p")
-        elif sel in ("ba/b", "bestaudio/best"):
-            lines.append("📺 **Quality:** audio only")
-        elif sel in ("bv*+ba/b", "best"):
-            lines.append("📺 **Quality:** best")
     lines.append(f"⚙️ **Service:** {provider_name}")
     return "\n".join(lines)
 
@@ -823,15 +747,7 @@ def for_line(chat, user) -> str:
 
 
 def action_keyboard(token: str) -> InlineKeyboardMarkup:
-    # A bot cannot push a file to the user's disk: "📤 File" meant download on the server and
-    # upload again. For service links the 🔗 Link is the direct route (the user's own browser
-    # downloads straight from the service), so File only remains for yt-dlp media, which has no
-    # direct URL for merged/HLS streams.
-    entry = pending.get(token)
-    is_ytdlp = bool(entry) and (entry[1] == YTDLP_PROVIDER or entry[0].via == "ytdlp")
     row = [InlineKeyboardButton("🔗 Link", callback_data=f"link:{token}")]
-    if is_ytdlp:
-        row.append(InlineKeyboardButton("📤 File", callback_data=f"file:{token}"))
     rows = [row]
     if cfg.dripfiles:
         rows.append(
@@ -844,15 +760,6 @@ def action_keyboard(token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def remember_ytdlp(media: ytdlp_mod.MediaProbe) -> str:
-    if len(pending_ytdlp) > 200:
-        for key in list(pending_ytdlp)[:50]:
-            pending_ytdlp.pop(key, None)
-    token = uuid.uuid4().hex[:12]
-    pending_ytdlp[token] = media
-    return token
-
-
 def remember_ad_streams(probe: AdStreamProbe) -> str:
     if len(pending_ad_streams) > 200:
         for key in list(pending_ad_streams)[:50]:
@@ -860,23 +767,6 @@ def remember_ad_streams(probe: AdStreamProbe) -> str:
     token = uuid.uuid4().hex[:12]
     pending_ad_streams[token] = probe
     return token
-
-
-def quality_keyboard(token: str, options: list[ytdlp_mod.QualityOption]) -> InlineKeyboardMarkup:
-    """yt-dlp quality buttons in rows of 2 (utube-bot style)."""
-    rows: list[list[InlineKeyboardButton]] = []
-    row: list[InlineKeyboardButton] = []
-    for opt in options:
-        # callback_data max 64 bytes: yq:{12}:{key} cabe holgado
-        row.append(
-            InlineKeyboardButton(opt.label, callback_data=f"yq:{token}:{opt.key}")
-        )
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    return InlineKeyboardMarkup(rows)
 
 
 def ad_stream_keyboard(token: str, probe: AdStreamProbe) -> InlineKeyboardMarkup:
@@ -908,10 +798,6 @@ def describe_ad_streams(probe: AdStreamProbe) -> str:
         "Choose the **quality** (AllDebrid stream):",
     ]
     return "\n".join(lines)
-
-
-def ytdlp_format(link: UnrestrictedLink) -> str:
-    return link.format_selector or cfg.ytdlp_format
 
 
 def service_keyboard(user_id: int) -> InlineKeyboardMarkup:
@@ -947,8 +833,6 @@ async def safe_edit(message: Message, text: str, **kwargs):
 def build_help_text(group: bool = False, admin: bool = False) -> str:
     sources =["hoster links", "direct file links", "magnets / .torrent", "DripFiles shares",
                "controlc pastes", "filecrypt folders"]
-    if cfg.ytdlp:
-        sources.insert(2, "videos (yt-dlp)")
     lines = [
         "📖 **Help**\n",
         "**Just send me**",
@@ -1083,7 +967,7 @@ async def cmd_wget(client: Client, message: Message):
     if not is_url(url):
         await message.reply_text(
             "Usage: `/wget https://example.com/file.zip [name.ext]`\n\n"
-            "Downloads the URL as is (no debrid, no yt-dlp and no check on whether it "
+            "Downloads the URL as is (no debrid and no check on whether it "
             "\"looks like\" a file) and uploads it here. The name is optional, like `wget -O`."
         )
         return
@@ -1975,13 +1859,7 @@ def settings_view(uid: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def indexers_view() -> tuple[str, InlineKeyboardMarkup]:
-    overview, error = None, None
-    if cfg.prowlarr_url and cfg.prowlarr_key:
-        try:
-            overview = await health_mod.prowlarr_overview(cfg)
-        except RuntimeError as exc:
-            error = str(exc)
-    text = health_mod.render(overview, error)
+    text = health_mod.render()
     return text, InlineKeyboardMarkup(
         [[InlineKeyboardButton("🔄 Refresh", callback_data="mn:indexers")], [InlineKeyboardButton("⬅️ Settings", callback_data="mn:settings"), *HOME_ROW]]
     )
@@ -2278,6 +2156,12 @@ class SearchSession:
     category: str = "All"
     sort: str = "recommended"
     errors: dict = field(default_factory=dict)
+    # chat filters (🎛 Filters panel); results themselves stay unfiltered so the Mini App and numbering keep working
+    quality: str = "Any"
+    fmt: str = "Any"
+    size: str = "Any"
+    cached_only: bool = False
+    can_cache: bool = False  # the active debrid can check its cache, so the ⚡ toggle makes sense
     # group searches: who asked (a mention) and where, so every page says whose results they are and
     # a Mini App action posts its outcome back to that group, replying to the original message
     requester: str = ""
@@ -2300,41 +2184,132 @@ def _md_safe(text: str) -> str:
     return re.sub(r"[*_~`|\\]", "", text)
 
 
+SIZE_FILTERS: dict[str, tuple[float, float | None] | None] = {
+    "Any": None, "< 1 GB": (0, 1), "1–5 GB": (1, 5), "5–20 GB": (5, 20), "> 20 GB": (20, None),
+}
+_QUALITY_ORDER = ("Remux", "2160p", "1080p", "720p", "480p", "CAM", "Other")
+
+
+def _fmt_of(item) -> str:
+    """File type of a result: the real one when the debrid listed the files, else a guess from the title."""
+    return item.exts[0] if getattr(item, "exts", ()) else release_mod.format_of(item.title)
+
+
+def quality_options(session: "SearchSession") -> list[str]:
+    present = {release_mod.quality_of(r.title) for r in session.results}
+    return ["Any", *[q for q in _QUALITY_ORDER if q in present]]
+
+
+def format_options(session: "SearchSession") -> list[str]:
+    counts: dict[str, int] = {}
+    for r in session.results:
+        counts[_fmt_of(r)] = counts.get(_fmt_of(r), 0) + 1
+    common = sorted((f for f in counts if f != "Unknown"), key=lambda f: -counts[f])[:6]
+    return ["Any", *common]
+
+
+def _next_option(options: list[str], current: str) -> str:
+    return options[(options.index(current) + 1) % len(options)] if current in options else options[0]
+
+
+def session_view(session: "SearchSession") -> list[int]:
+    """Indexes into session.results that pass the chat filters (cached only, quality, format, size).
+    Buttons carry the real index, so a result keeps its number across filter changes."""
+    size = SIZE_FILTERS.get(session.size)
+    out = []
+    for i, r in enumerate(session.results):
+        if session.cached_only and r.cached is not True:
+            continue
+        if session.quality != "Any" and release_mod.quality_of(r.title) != session.quality:
+            continue
+        if session.fmt != "Any" and _fmt_of(r) != session.fmt:
+            continue
+        if size:
+            if not r.size:
+                continue
+            gb = r.size / 1024**3
+            if gb < size[0] or (size[1] is not None and gb >= size[1]):
+                continue
+        out.append(i)
+    return out
+
+
+def active_filters(session: "SearchSession") -> list[str]:
+    out = []
+    if session.cached_only:
+        out.append("⚡ Cached only")
+    if session.quality != "Any":
+        out.append(f"🎞 {session.quality}")
+    if session.fmt != "Any":
+        out.append(f"🗂 {session.fmt}")
+    if session.size != "Any":
+        out.append(f"📏 {session.size}")
+    return out
+
+
+def reset_filters(session: "SearchSession") -> None:
+    session.quality = session.fmt = session.size = "Any"
+    session.cached_only = False
+    session.page = 0
+
+
+def _page_of(session: "SearchSession") -> tuple[list[int], int, int]:
+    """(visible result indexes, page count, first index on the current page); clamps session.page."""
+    view = session_view(session)
+    pages = max(1, -(-len(view) // SEARCH_PAGE_SIZE))
+    session.page = max(0, min(session.page, pages - 1))
+    return view, pages, session.page * SEARCH_PAGE_SIZE
+
+
+def _short_source(source: str) -> str:
+    names = [s.strip() for s in source.split(",") if s.strip()]
+    if not names:
+        return ""
+    return _md_safe(names[0]) + (f" +{len(names) - 1}" if len(names) > 1 else "")
+
+
 def search_text(session: SearchSession, errors: dict[str, str] | None = None) -> str:
     errors = session.errors if errors is None else errors
-    pages = max(1, -(-len(session.results) // SEARCH_PAGE_SIZE))
-    start = session.page * SEARCH_PAGE_SIZE
+    view, pages, start = _page_of(session)
     icon = release_mod.CATEGORY_ICONS.get(session.category, "🔎")
-    lines = [
-        f"🔍 **{_md_safe(session.query)}** · {icon} {session.category} · {len(session.results)} results"
-        f" · page {session.page + 1}/{pages}"
-        + (f"\n👤 Requested by {session.requester}" if session.requester else "")
-        + "\n"
-    ]
-    for n, item in enumerate(session.results[start : start + SEARCH_PAGE_SIZE], start=1):
-        size = human_size(item.size) if item.size else "? size"
+    shown = f"{len(view)} of {len(session.results)}" if len(view) != len(session.results) else f"{len(view)}"
+    lines = [f"🔍 **{_md_safe(session.query)}**", f"{icon} {session.category} · {shown} results · page {session.page + 1}/{pages}"]
+    if session.requester:
+        lines.append(f"👤 Requested by {session.requester}")
+    active = active_filters(session)
+    if active:
+        lines.append("🎛 " + " · ".join(active))
+    lines.append("")
+    if not view:
+        lines.append("No results match these filters. Open 🎛 Filters to change them, or reset.")
+    for n, idx in enumerate(view[start : start + SEARCH_PAGE_SIZE], start=1):
+        item = session.results[idx]
         title = _md_safe(item.title)
-        if len(title) > 110:
-            title = title[:109] + "…"
-        badge = "⭐ " if item.recommended else ""
-        cached = "⚡ " if item.cached else ""
-        lib = "📥 in library · " if item.in_library else ""
+        if len(title) > 100:
+            title = title[:99] + "…"
+        flags = ("⭐ " if item.recommended else "") + ("⚡ " if item.cached else "") + ("📥 " if item.in_library else "")
         kind = "/".join(item.exts) if item.exts else release_mod.format_of(item.title)
-        kind = f" · 🗂 {kind}" if kind != "Unknown" else ""
-        lines.append(
-            f"**{n}.** {badge}{title}\n"
-            f"      {cached}{lib}📦 {size}{kind} · 🌱 {item.seeders} · 🧲 {item.leechers} · {_md_safe(item.source)}"
-            + (f"\n      🎞 {item.label}" if item.label else "")
-        )
+        details = [
+            item.label or release_mod.quality_of(item.title),
+            human_size(item.size) if item.size else "? size",
+        ]
+        if kind != "Unknown":
+            details.append(kind)
+        details.append(f"🌱 {item.seeders}")
+        src = _short_source(item.source)
+        if src:
+            details.append(src)
+        lines.append(f"**{n}.** {title}")
+        lines.append(f"      {flags}" + " · ".join(details))
         if item.recommended and item.reason:
-            lines.append(f"      💡 Recommended: {_md_safe(item.reason)}")
+            lines.append(f"      💡 {_md_safe(item.reason)}")
+        lines.append("")
     if errors:
         failed = ", ".join(f"{name} ({_md_safe(err)[:40]})" for name, err in errors.items())
-        lines.append(f"\n⚠️ Unavailable: {failed}")
-    if any(item.cached for item in session.results):
-        lines.append("\n⚡ = already cached, ready instantly.")
-    lines.append("\nTap a number to add it to your debrid.")
-    return "\n".join(lines)
+        lines.append(f"⚠️ Unavailable: {failed}")
+    if view:
+        lines.append("⭐ recommended · ⚡ cached · 📥 in your library\nTap a number to add it to your debrid.")
+    return "\n".join(lines).strip()
 
 
 def category_rows(prefix: str, current: str, token: str = "") -> list[list[InlineKeyboardButton]]:
@@ -2349,16 +2324,20 @@ def category_rows(prefix: str, current: str, token: str = "") -> list[list[Inlin
     return [buttons[:4], buttons[4:]]
 
 
+def _cached_button(token: str, session: "SearchSession", panel: bool = False) -> list[InlineKeyboardButton]:
+    if not session.can_cache:
+        return []
+    label = f"⚡ Cached only: {'On' if session.cached_only else 'Off'}"
+    return [InlineKeyboardButton(label, callback_data=f"tsf:{token}:{'p' if panel else ''}cached")]
+
+
 def search_keyboard(token: str, session: SearchSession) -> InlineKeyboardMarkup:
-    pages = max(1, -(-len(session.results) // SEARCH_PAGE_SIZE))
-    start = session.page * SEARCH_PAGE_SIZE
-    shown = session.results[start : start + SEARCH_PAGE_SIZE]
-    rows = [
-        [
-            InlineKeyboardButton(str(n), callback_data=f"ts:{token}:{start + n - 1}")
-            for n in range(1, len(shown) + 1)
-        ]
-    ]
+    """Result list: numbers, paging, then one row for sort + cached-only and one for the filter panel."""
+    view, pages, start = _page_of(session)
+    rows = []
+    shown = view[start : start + SEARCH_PAGE_SIZE]
+    if shown:
+        rows.append([InlineKeyboardButton(str(n), callback_data=f"ts:{token}:{idx}") for n, idx in enumerate(shown, 1)])
     if pages > 1:
         nav = []
         if session.page > 0:
@@ -2369,32 +2348,66 @@ def search_keyboard(token: str, session: SearchSession) -> InlineKeyboardMarkup:
         rows.append(nav)
     rows.append(
         [
-            InlineKeyboardButton(
-                f"↕ Sort: {release_mod.SORT_LABELS[session.sort]}", callback_data=f"tso:{token}:next"
-            )
+            InlineKeyboardButton(f"↕ {release_mod.SORT_LABELS[session.sort]}", callback_data=f"tso:{token}:next"),
+            *_cached_button(token, session),
+        ]
+    )
+    count = len(active_filters(session))
+    row = [InlineKeyboardButton("🎛 Filters" + (f" ({count})" if count else ""), callback_data=f"tsf:{token}:open")]
+    if count:
+        row.append(InlineKeyboardButton("♻️ Reset", callback_data=f"tsf:{token}:reset"))
+    rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
+def filter_text(session: "SearchSession") -> str:
+    view = session_view(session)
+    return (
+        f"🎛 **Filters** · {_md_safe(session.query)}\n"
+        f"{len(view)} of {len(session.results)} results match.\n\n"
+        "Tap a filter to cycle its options. Category searches again."
+    )
+
+
+def filter_keyboard(token: str, session: "SearchSession") -> InlineKeyboardMarkup:
+    rows = []
+    cached = _cached_button(token, session, panel=True)
+    if cached:
+        rows.append(cached)
+    rows.append(
+        [
+            InlineKeyboardButton(f"🎞 Quality: {session.quality}", callback_data=f"tsf:{token}:q"),
+            InlineKeyboardButton(f"🗂 Format: {session.fmt}", callback_data=f"tsf:{token}:f"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(f"📏 Size: {session.size}", callback_data=f"tsf:{token}:z"),
+            InlineKeyboardButton("♻️ Reset", callback_data=f"tsf:{token}:preset"),
         ]
     )
     rows.extend(category_rows("tcat", session.category, token))
-    rows.extend(about_row(token, session))
+    rows.append([InlineKeyboardButton(f"⬅️ Back to results ({len(session_view(session))})", callback_data=f"tsf:{token}:back")])
     return InlineKeyboardMarkup(rows)
 
 
 async def run_search(
-    user_id: int, query: str, category: str
+    user_id: int, query: str, category: str, filter_cached: bool = True
 ) -> tuple[list[search_mod.TorrentResult], dict[str, str]]:
-    """One search: sources -> cache check -> scoring -> user's sort order. Shared by chat and Mini App."""
+    """One search: sources -> cache check -> scoring -> user's sort order. Shared by chat and Mini App.
+    The chat keeps uncached results (filter_cached=False) and applies ⚡ Cached only itself, as a toggle."""
     users.begin_search(user_id, query)  # per-user rate limit + usage record (raises users.LimitError)
     provider = provider_for(user_id)
     results, errors = await search_mod.search_all(
         debrid_http,
         query,
         cfg,
-        limit=100 if webapp_base_url else 40,
+        limit=100,  # the chat filters (quality, format, size, cached) need a good pool to work on
         category=None if category == "All" else category,
     )
     await mark_cached(results, provider)
     await mark_in_library(results, provider)
-    if settings_mod.get(user_id, "cached_only") and getattr(provider, "supports_cache_check", False):
+    if filter_cached and settings_mod.get(user_id, "cached_only") and getattr(provider, "supports_cache_check", False):
         results = [r for r in results if r.cached]
     release_mod.rank(results, cfg.score_weights, settings_mod.prefs_for_ranking(user_id))
     if not settings_mod.get(user_id, "recommend"):
@@ -2404,6 +2417,13 @@ async def run_search(
     await attach_media(results)
     store.add_history(user_id, query, category)
     return results, errors
+
+
+def _can_check_cache(user_id: int) -> bool:
+    try:
+        return bool(providers) and bool(getattr(provider_for(user_id), "supports_cache_check", False))
+    except Exception:
+        return False
 
 
 async def attach_media(results: list[search_mod.TorrentResult]) -> None:
@@ -2475,25 +2495,28 @@ def about_row(token: str, session: "SearchSession") -> list[list[InlineKeyboardB
     ]
 
 
-def search_summary_keyboard(token: str, session: "SearchSession | None" = None) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "🔎 Open Results", web_app=WebAppInfo(url=f"{webapp_base_url}/app?t={token}")
-                )
-            ],
-            [InlineKeyboardButton("💬 Show in chat", callback_data=f"tsp:{token}:0")],
-            *(about_row(token, session) if session else []),
-        ]
-    )
+def search_summary_keyboard(
+    token: str, session: "SearchSession | None" = None, group: bool = False
+) -> InlineKeyboardMarkup:
+    """The first message of a search: "Show in chat" (a new message with the list) and, only while the
+    Mini App is on (WEBAPP_ENABLED), "Open Results". web_app buttons are private-chat only, so groups
+    use the Direct Link URL (and get no button without one)."""
+    rows = []
+    if webapp_base_url:
+        if not group:
+            rows.append([InlineKeyboardButton("🔎 Open Results", web_app=WebAppInfo(url=f"{webapp_base_url}/app?t={token}"))])
+        elif webapp_direct_link:
+            rows.append([InlineKeyboardButton("🔎 Open Results", url=f"https://t.me/{webapp_direct_link}?startapp={token}")])
+    rows.append([InlineKeyboardButton("💬 Show in chat", callback_data=f"tsc:{token}")])
+    rows.extend(about_row(token, session) if session else [])
+    return InlineKeyboardMarkup(rows)
 
 
 async def show_search(status: Message, user_id: int, query: str, category: str):
     """Run a search and render it into `status` (an existing message that gets edited)."""
     await safe_edit(status, f"🔍 Searching **{_md_safe(query)}**...")
     try:
-        results, errors = await run_search(user_id, query, category)
+        results, errors = await run_search(user_id, query, category, filter_cached=False)
     except users.LimitError as exc:
         await safe_edit(status, f"⏳ {exc}")
         return
@@ -2509,8 +2532,7 @@ async def show_search(status: Message, user_id: int, query: str, category: str):
             status,
             f"No results for **{_md_safe(query)}**"
             f"{'' if category == 'All' else ' in ' + category}.{detail}\n"
-            "Try another category or fewer words."
-            + ("\n⚡ Cached-only is ON (see /settings)." if settings_mod.get(user_id, "cached_only") else ""),
+            "Try another category or fewer words.",
             reply_markup=InlineKeyboardMarkup([*category_rows("tcd", category), HOME_ROW]),
         )
         return
@@ -2521,7 +2543,9 @@ async def show_search(status: Message, user_id: int, query: str, category: str):
         category=category,
         sort=store.get(user_id, "sort", "recommended"),
         errors=errors,
+        can_cache=_can_check_cache(user_id),
     )
+    session.cached_only = session.can_cache and bool(settings_mod.get(user_id, "cached_only"))
     if groups_mod.is_group_chat(status.chat):
         session.requester = tag_for(status.chat, user_id)
         session.chat_id = status.chat.id
@@ -2529,32 +2553,14 @@ async def show_search(status: Message, user_id: int, query: str, category: str):
         session.reply_to = getattr(origin, "id", None) or status.id
     token = remember_search(session)
     who = f"\n👤 Requested by {session.requester}" if session.requester else ""
-    if webapp_base_url and webapp_direct_link and groups_mod.is_group_chat(status.chat):
-        # groups: a Direct Link Mini App through a plain URL button (web_app buttons are private-chat only)
-        failed = ("\n⚠️ Unavailable: " + ", ".join(errors)) if errors else ""
-        await safe_edit(
-            status,
-            f"🔍 **{_md_safe(query)}** · {len(results)} results{who}{failed}",
-            reply_markup=InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("🔎 Open Results", url=f"https://t.me/{webapp_direct_link}?startapp={token}")],
-                    [InlineKeyboardButton("💬 Show in chat", callback_data=f"tsp:{token}:0")],
-                    *(about_row(token, session)),
-                ]
-            ),
-        )
-        return
-    if webapp_base_url and not groups_mod.is_group_chat(status.chat):
-        # Mini App available: a short message + button; the chat list stays one tap away
-        # (web_app buttons are rejected by Telegram outside private chats, so groups get the list)
-        failed = ("\n⚠️ Unavailable: " + ", ".join(errors)) if errors else ""
-        await safe_edit(
-            status,
-            f"🔍 **{_md_safe(query)}** · {len(results)} results{who}{failed}",
-            reply_markup=search_summary_keyboard(token, session),
-        )
-        return
-    await safe_edit(status, search_text(session), reply_markup=search_keyboard(token, session))
+    # always a short summary first; the list is a separate message ("Show in chat"), the Mini App
+    # button only appears while WEBAPP_ENABLED is on
+    failed = ("\n⚠️ Unavailable: " + ", ".join(errors)) if errors else ""
+    await safe_edit(
+        status,
+        f"🔍 **{_md_safe(query)}** · {len(results)} results{who}{failed}",
+        reply_markup=search_summary_keyboard(token, session, group=groups_mod.is_group_chat(status.chat)),
+    )
 
 
 def search_picker(user_id: int, group: bool = False) -> tuple[str, InlineKeyboardMarkup]:
@@ -2640,7 +2646,7 @@ async def handle_search_switch(query: CallbackQuery, session: SearchSession, tok
     await query.answer(f"Searching {arg}...")
     await safe_edit(query.message, f"🔍 Searching **{_md_safe(session.query)}** in {arg}...")
     try:
-        results, errors = await run_search(session.user_id, session.query, arg)
+        results, errors = await run_search(session.user_id, session.query, arg, filter_cached=False)
     except users.LimitError as exc:
         await safe_edit(query.message, f"⏳ {exc}", reply_markup=search_keyboard(token, session))
         return
@@ -2649,6 +2655,7 @@ async def handle_search_switch(query: CallbackQuery, session: SearchSession, tok
         await safe_edit(query.message, f"❌ Search failed: {exc}", reply_markup=search_keyboard(token, session))
         return
     session.results, session.errors, session.category, session.page = results, errors, arg, 0
+    session.quality = session.fmt = session.size = "Any"  # their options belong to the old result set
     if not results:
         await safe_edit(
             query.message,
@@ -2657,6 +2664,41 @@ async def handle_search_switch(query: CallbackQuery, session: SearchSession, tok
         )
         return
     await safe_edit(query.message, search_text(session), reply_markup=search_keyboard(token, session))
+
+
+async def handle_search_filters(query: CallbackQuery, session: SearchSession, token: str, arg: str):
+    """🎛 Filters: open/close the panel and cycle cached-only, quality, format, size (no new search)."""
+    panel = arg.startswith("p")  # pcached / preset: pressed inside the panel, so it stays on the panel
+    if panel:
+        arg = arg[1:]
+    if arg in ("open", "q", "f", "z", "cached", "reset"):
+        if arg == "q":
+            session.quality = _next_option(quality_options(session), session.quality)
+        elif arg == "f":
+            session.fmt = _next_option(format_options(session), session.fmt)
+        elif arg == "z":
+            session.size = _next_option(list(SIZE_FILTERS), session.size)
+        elif arg == "cached":
+            if not session.can_cache:
+                await query.answer("This debrid can't check its cache.", show_alert=True)
+                return
+            session.cached_only = bool(settings_mod.cycle(session.user_id, "cached_only"))  # same switch as /settings
+        elif arg == "reset":
+            reset_filters(session)
+            store.put(session.user_id, "cached_only", False)
+        if arg != "open":
+            session.page = 0
+        await query.answer()
+        if arg in ("cached", "reset") and not panel:
+            await safe_edit(query.message, search_text(session), reply_markup=search_keyboard(token, session))
+            return
+        await safe_edit(query.message, filter_text(session), reply_markup=filter_keyboard(token, session))
+        return
+    if arg == "back":
+        await query.answer()
+        await safe_edit(query.message, search_text(session), reply_markup=search_keyboard(token, session))
+        return
+    await query.answer()
 
 
 async def mark_in_library(results: list[search_mod.TorrentResult], provider: DebridProvider) -> None:
@@ -2706,6 +2748,14 @@ async def handle_search_callback(query: CallbackQuery, action: str, value: str):
     if action in ("tso", "tcat"):
         await handle_search_switch(query, session, token, action, arg)
         return
+    if action == "tsc":  # "Show in chat": the list goes into a new message under the summary
+        await query.answer()
+        session.page = 0
+        await query.message.reply_text(search_text(session), reply_markup=search_keyboard(token, session))
+        return
+    if action == "tsf":
+        await handle_search_filters(query, session, token, arg)
+        return
     try:
         idx = int(arg)
     except ValueError:
@@ -2735,7 +2785,7 @@ async def handle_search_callback(query: CallbackQuery, action: str, value: str):
 async def add_search_result(
     provider: DebridProvider, message: Message, item: search_mod.TorrentResult
 ) -> bool:
-    """Send one search result to the debrid (magnet, Prowlarr link or .torrent URL).
+    """Send one search result to the debrid (magnet or .torrent URL).
     Used by the chat buttons and the Mini App. True if it was added."""
     uid = getattr(provider, "uid", None)
     if uid is not None:  # the indexer already told us the size: refuse before adding anything
@@ -2746,19 +2796,7 @@ async def add_search_result(
             return False
     if item.magnet:
         return await start_torrent(provider, message, magnet=item.magnet)
-    if item.via_prowlarr:
-        # Prowlarr proxy link (local, carries the API key): resolve it here, never share it
-        try:
-            magnet, raw = await search_mod.resolve_prowlarr(item, cfg)
-        except Exception as exc:
-            await message.reply_text(f"❌ Could not get this torrent from Prowlarr: {exc}")
-            return False
-        if magnet:
-            return await start_torrent(provider, message, magnet=magnet)
-        return await start_torrent(
-            provider, message, raw=raw, filename=f"{item.title[:80]}.torrent"
-        )
-    # Torznab sometimes only offers a .torrent URL
+    # Some sources only offer a .torrent URL
     try:
         async with debrid_http.get(item.torrent_url) as resp:
             resp.raise_for_status()
@@ -2892,28 +2930,6 @@ async def process_text(message: Message, body: str):
     url = normalize_mirrors(text)
     status: Message | None = None
 
-    # Recognized media sites: yt-dlp menu first (if enabled)
-    if cfg.ytdlp and prefers_ytdlp_first(url):
-        status = await message.reply_text("🎬 Looking for qualities with yt-dlp...")
-        try:
-            media = await ytdlp_mod.probe(url)
-        except ytdlp_mod.YtDlpError as ytdlp_exc:
-            log.info("yt-dlp (preferred) failed for %s: %s; trying debrid", url, ytdlp_exc)
-            await safe_edit(
-                status,
-                f"🎬 yt-dlp failed (trying debrid)…\n`{ytdlp_exc}`",
-            )
-        else:
-            if media.options:
-                token = remember_ytdlp(media)
-                await safe_edit(
-                    status,
-                    ytdlp_mod.describe_media(media),
-                    reply_markup=quality_keyboard(token, media.options),
-                )
-                return
-            await safe_edit(status, "🎬 yt-dlp found no formats; trying debrid…")
-
     if providers:
         first = providers_for_url(message.from_user.id, url)[0]
         status_text = f"🔎 Unlocking with {first.name}..."
@@ -2925,10 +2941,8 @@ async def process_text(message: Message, body: str):
         await safe_edit(status, status_text)
 
     try:
-        # no automatic yt-dlp here: if debrid/direct fails, quality menu
-        # (except recognized sites, already tried above)
         link, provider_name = await resolve_link(
-            message.from_user.id, url, allow_ytdlp=False, auto_pick_stream=False
+            message.from_user.id, url, auto_pick_stream=False
         )
     except NeedsStreamChoice as stream_exc:
         probe = stream_exc.probe
@@ -2940,31 +2954,7 @@ async def process_text(message: Message, body: str):
         )
         return
     except DebridError as debrid_exc:
-        if not cfg.ytdlp:
-            await safe_edit(status, f"❌ {debrid_exc}")
-            return
-        if prefers_ytdlp_first(url):
-            # yt-dlp was already tried at the start
-            await safe_edit(status, f"❌ {debrid_exc}")
-            return
-        await safe_edit(status, "🎬 Looking for qualities with yt-dlp...")
-        try:
-            media = await ytdlp_mod.probe(url)
-        except ytdlp_mod.YtDlpError as ytdlp_exc:
-            await safe_edit(
-                status,
-                f"❌ {debrid_exc}\n\n🎬 yt-dlp: {ytdlp_exc}",
-            )
-            return
-        if not media.options:
-            await safe_edit(status, f"❌ {debrid_exc}\n\n🎬 yt-dlp: no formats")
-            return
-        token = remember_ytdlp(media)
-        await safe_edit(
-            status,
-            ytdlp_mod.describe_media(media),
-            reply_markup=quality_keyboard(token, media.options),
-        )
+        await safe_edit(status, f"❌ {debrid_exc}")
         return
 
     if provider_name == DIRECT_PROVIDER:
@@ -3628,7 +3618,7 @@ async def on_callback(client: Client, query: CallbackQuery):
         await handle_torrent_picker(query, value)
         return
 
-    if action in ("ts", "tsp", "tso", "tcat", "tcd", "tsh"):
+    if action in ("ts", "tsp", "tso", "tcat", "tcd", "tsh", "tsc", "tsf"):
         await handle_search_callback(query, action, value)
         return
 
@@ -3662,32 +3652,6 @@ async def on_callback(client: Client, query: CallbackQuery):
             await query.message.edit_reply_markup(service_keyboard(query.from_user.id))
         except MessageNotModified:
             pass
-        return
-
-    # yq:token:quality_key — yt-dlp quality menu
-    if action == "yq":
-        token, _, qkey = value.partition(":")
-        media = pending_ytdlp.get(token)
-        if not media:
-            await query.answer("This menu has expired, send the link again.", show_alert=True)
-            return
-        option = next((o for o in media.options if o.key == qkey), None)
-        if not option:
-            await query.answer("Quality not available.", show_alert=True)
-            return
-        await query.answer(option.label)
-        link = ytdlp_mod.link_from_probe(media, option)
-        # keep the probe in case the user wants to go back… but simplify:
-        # move on to Link/File and release the quality menu
-        pending_ytdlp.pop(token, None)
-        action_token = remember(link, YTDLP_PROVIDER)
-        back_rows = action_keyboard(action_token).inline_keyboard
-        # button to reopen qualities if the probe still… we already deleted it; re-probing is expensive
-        await safe_edit(
-            query.message,
-            describe(link, YTDLP_PROVIDER) + f"\n\n✅ Quality: **{option.label}**",
-            reply_markup=InlineKeyboardMarkup(back_rows),
-        )
         return
 
     # aq:token:stream_id — AllDebrid streaming quality menu
@@ -3749,43 +3713,11 @@ async def on_callback(client: Client, query: CallbackQuery):
             await query.answer("This link belongs to another user.", show_alert=True)
             return
         link, provider_name = entry
-        is_ytdlp = provider_name == YTDLP_PROVIDER or link.via == "ytdlp"
 
         if action == "link":
             await query.answer()
             # In a group the link is posted right there, tagging the member it was made for.
             head = describe(link, provider_name) + for_line(query.message.chat, query.from_user)
-            if is_ytdlp:
-                if link_proxy:
-                    await safe_edit(
-                        query.message,
-                        head
-                        + f"\n\n🔗 [Download]({public_url(link)})\n\n"
-                        "__The relay resolves the temporary URL when the download starts. "
-                        "For HLS/DASH use 📤 File or 💧 DripFiles.__",
-                    )
-                    return
-                await safe_edit(query.message, head + "\n\n🎬 Getting direct URL...")
-                try:
-                    direct = await ytdlp_mod.stream_url(
-                        link.url, ytdlp_format(link)
-                    )
-                except ytdlp_mod.YtDlpError as exc:
-                    await safe_edit(
-                        query.message,
-                        head
-                        + f"\n\n❌ No usable direct URL: {exc}\n"
-                        "Try the **📤 File** or **💧 DripFiles** option.",
-                    )
-                    return
-                await safe_edit(
-                    query.message,
-                    head
-                    + f"\n\n🔗 [Download]({direct})\n\n"
-                    "__Temporary platform URL; it may expire. "
-                    "For HLS/DASH use 📤 File or 💧 DripFiles.__",
-                )
-                return
             await safe_edit(query.message, head + f"\n\n🔗 [Download]({public_url(link)})")
             return
 
@@ -3812,52 +3744,15 @@ async def on_callback(client: Client, query: CallbackQuery):
                     query.message,
                     link,
                     session=session_for(provider_name),
-                    via_ytdlp=is_ytdlp,
                     owner_id=query.from_user.id,
                 )
             )
             return
 
-        # action == "file"
-        if not is_ytdlp:  # buttons from before it was removed
-            await query.answer(
-                "📤 File was removed. Use 🔗 Link: your browser downloads straight from the service.",
-                show_alert=True,
-            )
-            return
-        if link.size and link.size > MAX_TG_SIZE:
-            await query.answer()
-            size_note = (
-                f"\n\n❌ Exceeds Telegram's 2 GB limit."
-                if not is_ytdlp
-                else f"\n\n❌ The estimated size ({human_size(link.size)}) exceeds the "
-                "Telegram 2 GB limit."
-            )
-            if is_ytdlp:
-                await safe_edit(query.message, describe(link, provider_name) + size_note)
-            else:
-                await safe_edit(
-                    query.message,
-                    describe(link, provider_name)
-                    + size_note
-                    + f"\n🔗 [Download]({public_url(link)})",
-                )
-            return
-
-        await query.answer("Preparing the transfer...")
-        try:
-            await query.message.edit_reply_markup(None)
-        except Exception:
-            pass
-        spawn(
-            transfer(
-                client,
-                query.message,
-                link,
-                session=session_for(provider_name),
-                via_ytdlp=is_ytdlp,
-                owner_id=query.from_user.id,
-            )
+        # action == "file": the button no longer exists; only stale messages can send it
+        await query.answer(
+            "📤 File was removed. Use 🔗 Link: your browser downloads straight from the service.",
+            show_alert=True,
         )
 
 
@@ -4145,7 +4040,6 @@ async def transfer(
     message: Message,
     link: UnrestrictedLink,
     session: aiohttp.ClientSession | None = None,
-    via_ytdlp: bool = False,
     raw: bool = False,
     autoname: bool = False,
     owner_id: int | None = None,
@@ -4153,12 +4047,11 @@ async def transfer(
     progress = await message.reply_text("⬇️ Downloading...")
     # The owner is the user, not the chat: in a group the chat id belongs to nobody in particular.
     owner_id = message.chat.id if owner_id is None else owner_id
-    # yt-dlp runs in a worker thread that a cancel could not stop, so it gets no Cancel button
-    job = None if via_ytdlp else await begin_job(progress, owner_id)
+    job = await begin_job(progress, owner_id)
     path = None
     try:
         path, link = await materialize_download(
-            link, progress, session=session, via_ytdlp=via_ytdlp, raw=raw, autoname=autoname
+            link, progress, session=session, raw=raw, autoname=autoname
         )
         await upload_to_telegram(client, message.chat.id, path, link, progress, tag_for(message.chat, owner_id))
         end_job(progress, job)
@@ -4168,20 +4061,15 @@ async def transfer(
         await safe_edit(progress, "🚫 Cancelled. Nothing was kept.")
     except FileTooLarge as exc:
         end_job(progress, job)
-        extra = ""
-        if not via_ytdlp:
-            extra = f"\n🔗 [Download]({public_url(link)})"
-            tag = tag_for(message.chat, owner_id)
-            if tag:
-                extra += f"\n👤 For {tag}"
+        extra = f"\n🔗 [Download]({public_url(link)})"
+        tag = tag_for(message.chat, owner_id)
+        if tag:
+            extra += f"\n👤 For {tag}"
         await safe_edit(
             progress,
             f"❌ The file is {human_size(exc.size)} and exceeds the 2 GB limit."
             + extra,
         )
-    except ytdlp_mod.YtDlpError as exc:
-        end_job(progress, job)
-        await safe_edit(progress, f"❌ yt-dlp: {exc}")
     except aiohttp.ClientResponseError as exc:
         end_job(progress, job)
         log.info("The server responded %s while downloading %s", exc.status, link.filename)
@@ -4205,25 +4093,21 @@ async def materialize_download(
     progress: Message,
     *,
     session: aiohttp.ClientSession | None = None,
-    via_ytdlp: bool = False,
     raw: bool = False,
     autoname: bool = False,
 ) -> tuple[str, UnrestrictedLink]:
-    """Downloads the file to disk (debrid/direct or yt-dlp) and adjusts the name."""
-    if via_ytdlp:
-        path = await download_with_ytdlp(link, progress)
-    else:
-        path = await download_file(
-            link,
-            progress,
-            session=session or debrid_http,
-            allow_html=raw,
-            # wget mode identifies as wget when downloading too, not just when probing
-            user_agent=WGET_USER_AGENT if raw else None,
-            name_from_response=autoname,
-        )
+    """Downloads the file to disk and adjusts the name."""
+    path = await download_file(
+        link,
+        progress,
+        session=session or debrid_http,
+        allow_html=raw,
+        # wget mode identifies as wget when downloading too, not just when probing
+        user_agent=WGET_USER_AGENT if raw else None,
+        name_from_response=autoname,
+    )
     final_name = os.path.basename(path)
-    if (via_ytdlp or autoname) and final_name and final_name != link.filename:
+    if autoname and final_name and final_name != link.filename:
         display = re.sub(r"^[0-9a-f]{8}_", "", final_name, count=1)
         link = UnrestrictedLink(
             url=link.url,
@@ -4231,7 +4115,6 @@ async def materialize_download(
             host=link.host,
             size=link.size,
             via=link.via,
-            format_selector=link.format_selector,
         )
     return path, link
 
@@ -4254,18 +4137,15 @@ async def transfer_to_dripfiles(
     message: Message,
     link: UnrestrictedLink,
     session: aiohttp.ClientSession | None = None,
-    via_ytdlp: bool = False,
     owner_id: int | None = None,
 ):
     """Downloads the file and uploads it to DripFiles; returns the public link."""
     progress = await message.reply_text("⬇️ Downloading for DripFiles...")
     owner_id = message.chat.id if owner_id is None else owner_id
-    job = None if via_ytdlp else await begin_job(progress, owner_id)
+    job = await begin_job(progress, owner_id)
     path = None
     try:
-        path, link = await materialize_download(
-            link, progress, session=session, via_ytdlp=via_ytdlp
-        )
+        path, link = await materialize_download(link, progress, session=session)
         size = os.path.getsize(path)
         if size > dripfiles_mod.MAX_SIZE:
             raise FileTooLarge(size)
@@ -4330,9 +4210,6 @@ async def transfer_to_dripfiles(
     except dripfiles_mod.DripFilesError as exc:
         end_job(progress, job)
         await safe_edit(progress, f"❌ DripFiles: {exc}")
-    except ytdlp_mod.YtDlpError as exc:
-        end_job(progress, job)
-        await safe_edit(progress, f"❌ yt-dlp: {exc}")
     except Exception as exc:
         end_job(progress, job)
         log.exception("Error uploading to DripFiles %s", link.filename)
@@ -4341,76 +4218,6 @@ async def transfer_to_dripfiles(
         end_job(progress, job)
         if path and os.path.exists(path):
             os.remove(path)
-
-
-async def download_with_ytdlp(link: UnrestrictedLink, progress: Message) -> str:
-    """Downloads with yt-dlp (supports HLS/DASH and video+audio merging)."""
-    loop = asyncio.get_running_loop()
-    last_edit = [0.0]
-    # the hook runs in a thread: queue edits onto the bot's loop
-    pending_update: list[tuple[int, int] | None] = [None]
-    update_scheduled = [False]
-
-    async def flush_progress():
-        update_scheduled[0] = False
-        data = pending_update[0]
-        if not data:
-            return
-        downloaded, total = data
-        now = time.monotonic()
-        if now - last_edit[0] < 3:
-            return
-        last_edit[0] = now
-        if total:
-            pct = min(99.0, downloaded * 100 / total)
-            text = (
-                f"⬇️ yt-dlp · **{link.filename}**\n"
-                f"`[{progress_bar(pct)}]` {pct:.1f}% "
-                f"({human_size(downloaded)}/{human_size(total)})"
-            )
-        else:
-            text = (
-                f"⬇️ yt-dlp · **{link.filename}**\n"
-                f"Downloaded: {human_size(downloaded)}"
-            )
-        await safe_edit(progress, text)
-
-    def on_progress(downloaded: int, total: int) -> None:
-        pending_update[0] = (downloaded, total)
-        if update_scheduled[0]:
-            return
-        update_scheduled[0] = True
-        loop.call_soon_threadsafe(lambda: spawn(flush_progress()))
-
-    await safe_edit(progress, f"⬇️ yt-dlp · **{link.filename}**\nPreparing...")
-    path = await ytdlp_mod.download(
-        link.url,
-        cfg.download_dir,
-        format_selector=ytdlp_format(link),
-        on_progress=on_progress,
-        max_filesize=MAX_TG_SIZE,
-    )
-    if cfg.ytdlp_reencode_h264:
-        try:
-            if ytdlp_mod.needs_h264_reencode(path):
-                await safe_edit(
-                    progress,
-                    f"🎬 Re-encoding to H.264 · **{link.filename}**\n"
-                    "This may take a while (QuickTime/Mac compatible)…",
-                )
-            path = await ytdlp_mod.ensure_h264_aac(path)
-        except ytdlp_mod.YtDlpError:
-            if path and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            raise
-    size = os.path.getsize(path)
-    if size > MAX_TG_SIZE:
-        os.remove(path)
-        raise FileTooLarge(size)
-    return path
 
 
 async def download_file(
@@ -4568,7 +4375,9 @@ async def main():
     imported = users.import_legacy(store.legacy_users())  # people who used the bot before multi-user
     if imported:
         log.info("Imported %d existing user(s) from %s", imported, cfg.state_file or "state.json")
-    if cfg.search_sources and (cfg.webapp_url or cfg.webapp_tunnel):
+    if (cfg.webapp_url or cfg.webapp_tunnel) and not cfg.webapp_enabled:
+        log.info("Mini App is off (set WEBAPP_ENABLED=true to turn it back on); results are shown in chat")
+    if cfg.search_sources and cfg.webapp_enabled and (cfg.webapp_url or cfg.webapp_tunnel):
         try:
             webapp_server = webapp_mod.WebApp(
                 cfg.bot_token, pending_searches.get, webapp_add, webapp_search,
@@ -4607,28 +4416,12 @@ async def main():
                 rule_host,
                 slug,
             )
-    if cfg.ytdlp:
-        if not ytdlp_mod.available():
-            raise SystemExit(
-                "YTDLP=true but yt-dlp is not installed. "
-                "Install it with: pip install yt-dlp"
-            )
-        log.info(
-            "yt-dlp active (format: %s, reencode_h264: %s)",
-            cfg.ytdlp_format,
-            cfg.ytdlp_reencode_h264,
-        )
-        if cfg.ytdlp_reencode_h264 and not ytdlp_mod.ffmpeg_available():
-            log.warning(
-                "YTDLP_REENCODE_H264=true but ffmpeg/ffprobe is not in PATH; "
-                "re-encoding will fail when downloading. Install ffmpeg."
-            )
     if cfg.dripfiles:
         log.info("DripFiles active (free API, no key)")
-    if not providers and not cfg.ytdlp:
+    if not providers:
         raise SystemExit(
             "Configure at least one debrid API key "
-            "(REALDEBRID_API_KEY, ALLDEBRID_API_KEY, …) or enable YTDLP=true"
+            "(REALDEBRID_API_KEY, ALLDEBRID_API_KEY, …)"
         )
     # Torrents already in the shared account before multi-user support belong to the first admin
     # (the only person who could have added them); done once per service.
@@ -4693,8 +4486,6 @@ async def main():
                     log.debug("group command menu for admin %s in %s skipped: %s", admin_id, g["chat_id"], exc)
     me = await app.get_me()
     services = ", ".join(p.name for p in providers.values()) or "(ninguno)"
-    if cfg.ytdlp:
-        services = f"{services}, yt-dlp" if providers else "yt-dlp"
     log.info("Bot @%s started. Services: %s", me.username, services)
     if cfg.group_support:
         log.info(

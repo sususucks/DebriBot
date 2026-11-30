@@ -2,20 +2,6 @@
 # Only the host-specific values are overridden below (nothing in .env is edited).
 # Build:  docker build -t debrid-bot-base . ; docker compose up -d --build
 services:
-  prowlarr:
-    image: lscr.io/linuxserver/prowlarr:latest
-    container_name: prowlarr
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=Asia/Kolkata
-    volumes:
-      # same config folder the standalone prowlarr stack used (keeps indexers + API key)
-      - ../prowlarr/prowlarr:/config
-    ports:
-      - "127.0.0.1:9696:9696"
-    restart: unless-stopped
-
   debridbot:
     build:
       context: .
@@ -23,16 +9,12 @@ services:
     image: debrid-bot
     container_name: debridbot
     restart: unless-stopped
-    depends_on:
-      - prowlarr
     # keep the Telegram session in a mounted folder (SQLite needs to create its journal beside it)
     command: sh -c "ln -sf /session/debrid_bot.session /app/debrid_bot.session && exec python main.py"
     env_file: .env
     environment:
       # Windows-only / host-only values from .env, remapped for the container
       CLOUDFLARED_PATH: cloudflared
-      PROWLARR_URL: http://prowlarr:9696
-      TORZNAB_URL: ""
       PYTHONUNBUFFERED: "1"
       # Telegram groups (see README "Telegram groups"). Compose reads these from .env / the shell;
       # the defaults apply when they are not set. GROUP_ALLOWED_CHATS empty = no group is
@@ -43,8 +25,10 @@ services:
       GROUP_LEAVE_AFTER: ${GROUP_LEAVE_AFTER:-600}
       PRIVATE_USER_IDS: ${PRIVATE_USER_IDS:-}
       PRIVATE_OPEN: ${PRIVATE_OPEN:-false}
-      # Mini App: listen on the compose network so the cloudflared service can reach it
+      # Mini App: OFF unless WEBAPP_ENABLED=true in .env (results are shown in chat instead).
+      # Listen on the compose network so the cloudflared service can reach it
       # (the port is NOT published on the host). Set WEBAPP_URL / WEBAPP_DIRECT_LINK in .env.
+      WEBAPP_ENABLED: ${WEBAPP_ENABLED:-false}
       WEBAPP_HOST: 0.0.0.0
       WEBAPP_PORT: "8850"
     extra_hosts:

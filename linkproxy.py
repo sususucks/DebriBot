@@ -129,8 +129,8 @@ class LinkProxy:
                 text="Could not prepare the temporary link. Request it again from the bot."
             )
 
-        # yt-dlp may need User-Agent, Referer or other headers from the
-        # extractor. Host/Content-Length/Range are controlled by this request.
+        # the target may need User-Agent, Referer or other headers from the
+        # resolver. Host/Content-Length/Range are controlled by this request.
         headers = {
             key: value
             for key, value in target.headers.items()

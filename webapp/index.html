@@ -118,7 +118,7 @@ const token = new URLSearchParams(location.search).get("t")
 const headers = { "Authorization": "tma " + tg.initData, "Content-Type": "application/json" };
 const $ = id => document.getElementById(id);
 const GB = 1024 ** 3, CHUNK = 20;
-const ICON = { All: "🔎", Movies: "🎬", "TV Shows": "📺", Games: "🎮", Anime: "🎌", Software: "💻", Other: "📚" };
+const ICON = { All: "🔎", Movies: "🎬", "TV Shows": "📺", Games: "🎮", Anime: "🎌", Software: "💻", Books: "📚", Other: "📦" };
 let data = null, all = [], blocks = [], rendered = 0, busy = false;
 
 const human = n => {

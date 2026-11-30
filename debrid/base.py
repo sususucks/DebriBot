@@ -16,10 +16,8 @@ class UnrestrictedLink:
     filename: str
     host: str
     size: int | None = None
-    # "ytdlp" = must be downloaded with yt-dlp (HLS/DASH, etc.), not a plain GET
+    # how the link was obtained (informational)
     via: str | None = None
-    # selector de formato yt-dlp (p.ej. "bv*[height=720]+ba/b") si via=ytdlp
-    format_selector: str | None = None
 
 
 @dataclass

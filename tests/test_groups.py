@@ -397,6 +397,17 @@ def find_cb(message, prefix):
     return next((d for d in cbdata(message) if d.startswith(prefix)), None)
 
 
+def expand(message):
+    """A search reply is a short summary first; "Show in chat" sends the list as a new message. Returns that list."""
+    tsc = next((d for d in cbdata(message) if d.startswith("tsc:")), None)
+    if not tsc:
+        return message
+    sess = main.pending_searches[tsc.split(":")[1]]
+    n = len(client.sent)
+    run(press(sess.user_id, message, tsc))
+    return client.sent[-1] if len(client.sent) > n else message
+
+
 # =========================================================================== 5. routing through the real dispatcher
 print("5. group commands (real dispatcher)")
 fresh()
@@ -506,7 +517,7 @@ run(dispatch(m))
 status = client.sent[-1]
 check("reply is in the group, threaded to the request", status.chat.id == GROUP.id and status.reply_to_message.id == m.id)
 check("search used the query without the @botname", SEARCH_CALLS == ["dune part two"], str(SEARCH_CALLS))
-check("results rendered into the same message", "dune part two" in (status.text or "") and find_cb(status, "ts:") is not None, str(status.text)[:100])
+check("summary rendered into the same message, list one tap away", "dune part two" in (status.text or "") and find_cb(status, "tsc:") is not None and find_cb(status, "ts:") is None, str(status.text)[:100])
 sess = next(iter(main.pending_searches.values()))
 check("the session belongs to the MEMBER, not the group", sess.user_id == ALICE and sess.user_id != GROUP.id)
 check("the results message is owned by the member", g.owners.get(GROUP.id, status.id) == ALICE)
@@ -515,7 +526,7 @@ check("search rate/usage recorded for the member", users.searches_since(ALICE, 0
 fresh()
 run(dispatch(gmsg(BOB, "oppenheimer")))
 check("natural text searches", SEARCH_CALLS == ["oppenheimer"])
-check("and answers in the group", client.sent[-1].chat.id == GROUP.id and find_cb(client.sent[-1], "ts:") is not None)
+check("and answers in the group", client.sent[-1].chat.id == GROUP.id and find_cb(client.sent[-1], "tsc:") is not None)
 
 fresh()
 run(dispatch(gmsg(ALICE, "@DebriBot")))
@@ -528,7 +539,7 @@ mg = gmsg(ALICE, "/search dune")
 run(main.cmd_search(client, mg))
 gstatus = client.sent[-1]
 check("group: no web_app button (Telegram would reject it)", all(getattr(b, "web_app", None) is None for b in buttons(gstatus)))
-check("group: full result list is shown", find_cb(gstatus, "ts:") is not None)
+check("group: summary first, the list follows as its own message", find_cb(gstatus, "ts:") is None and find_cb(expand(gstatus), "ts:") is not None)
 mp = pmsg(ALICE, "/search dune")
 run(main.cmd_search(client, mp))
 pstatus = client.sent[-1]
@@ -543,7 +554,7 @@ urls = [getattr(b, "url", None) for b in buttons(dstatus) if getattr(b, "url", N
 tok = next(iter(main.pending_searches))
 check("group + direct link: URL button to t.me (allowed in groups)", urls == [f"https://t.me/DebriBot/results?startapp={tok}"], str(urls))
 check("group + direct link: still no web_app button", all(getattr(b, "web_app", None) is None for b in buttons(dstatus)))
-check("group + direct link: chat list stays one tap away", any(d.startswith("tsp:") for d in cbdata(dstatus)))
+check("group + direct link: chat list stays one tap away", any(d.startswith("tsc:") for d in cbdata(dstatus)))
 import config as config_mod
 check("direct link parsing", [config_mod._direct_link(v) for v in ("@Bot/app", "https://t.me/Bot/app?startapp=x", "Bot", "", None)] == ["Bot/app", "Bot/app", None, None, None])
 main.webapp_direct_link = None
@@ -606,7 +617,7 @@ ra = client.sent[-1]
 rb = None
 run(main.cmd_search(client, gmsg(BOB, "/search oppenheimer")))
 rb = client.sent[-1]
-add_a, add_b = find_cb(ra, "ts:"), find_cb(rb, "ts:")
+ra, rb = expand(ra), expand(rb)  # summary -> the list message
 # the "add" button of a result is ts:<token>:<idx>
 add_a = next(d for d in cbdata(ra) if d.count(":") == 2 and d.startswith("ts:"))
 add_b = next(d for d in cbdata(rb) if d.count(":") == 2 and d.startswith("ts:"))
@@ -643,7 +654,7 @@ print("15. link delivery works for a member who never opened a private chat")
 fresh()
 client.blocked.add(ALICE)  # the bot can't DM her: it does not need to
 run(main.cmd_search(client, gmsg(ALICE, "/search dune part two")))
-ra = client.sent[-1]
+ra = expand(client.sent[-1])
 run(press(ALICE, ra, next(d for d in cbdata(ra) if d.count(":") == 2 and d.startswith("ts:"))))
 run(settle())
 card = next(m for m in client.sent if find_cb(m, "link:"))
@@ -772,7 +783,7 @@ first = client.sent[-1]
 run(main.cmd_search(client, gmsg(ALICE, "/search oppenheimer")))
 check("second search by the limited member is refused", "Rate" in client.sent[-1].text or "limit" in client.sent[-1].text.lower() or "⏳" in client.sent[-1].text, client.sent[-1].text)
 run(main.cmd_search(client, gmsg(BOB, "/search oppenheimer")))
-check("another member in the same group is unaffected", find_cb(client.sent[-1], "ts:") is not None)
+check("another member in the same group is unaffected", find_cb(client.sent[-1], "tsc:") is not None)
 
 print("21. cancelling transfers: the owner is the user, not the chat")
 fresh()
@@ -914,7 +925,10 @@ fresh()
 main.webapp_base_url = None
 run(main.cmd_search(client, pmsg(ALICE, "/search dune part two")))
 pr = client.sent[-1]
-check("private search shows results", find_cb(pr, "ts:") is not None and pr.chat.id == ALICE)
+check("private search shows a summary first", find_cb(pr, "tsc:") is not None and find_cb(pr, "ts:") is None and pr.chat.id == ALICE)
+pr_summary = pr
+pr = expand(pr)
+check("\"Show in chat\" sends the list as a new message", pr is not pr_summary and find_cb(pr, "ts:") is not None)
 check("nothing is attributed in private chats", g.owners.get(ALICE, pr.id) is None)
 add = next(d for d in cbdata(pr) if d.count(":") == 2 and d.startswith("ts:"))
 ans = run(press(BOB, pr, add))

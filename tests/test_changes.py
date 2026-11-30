@@ -86,8 +86,8 @@ check("cached result gets real types", results[0].exts == ("MKV",) and results[1
 check("uncached result has none", results[2].exts == ())
 sess = main.SearchSession(query="q", results=results, user_id=1)
 txt = main.search_text(sess)
-check("Telegram list shows 🗂 MKV for cached", "🗂 MKV" in txt and "🗂 ZIP/EXE" in txt, txt)
-check("no badge when unknown", "Uncached 2020" in txt and txt.count("🗂") == 2)
+check("Telegram list shows the file type for cached", "· MKV ·" in txt and "· ZIP/EXE ·" in txt, txt)
+check("no file type when unknown", "Uncached 2020" in txt and "Unknown" not in txt)
 ser = webapp_mod.serialize(0, results[0])
 check("Mini App payload: exts + fmt", ser["exts"] == ["MKV"] and ser["fmt"] == "MKV")
 check("Mini App: falls back to the title guess", webapp_mod.serialize(2, ts.TorrentResult(title="X Album FLAC", source="x"))["fmt"] == "FLAC")
@@ -157,9 +157,6 @@ t1 = main.remember(plain, "TorBox")
 kb = labels(main.action_keyboard(t1))
 check("service links: no File button", not any("📤" in l for l in kb), str(kb))
 check("service links: Link and DripFiles remain", "🔗 Link" in kb and any("DripFiles" in l for l in kb), str(kb))
-yt = UnrestrictedLink(url="https://youtu.be/x", filename="v.mp4", host="youtube", via="ytdlp")
-t2 = main.remember(yt, main.YTDLP_PROVIDER)
-check("yt-dlp media keeps File (no direct URL exists)", any("📤" in l for l in labels(main.action_keyboard(t2))))
 
 
 class Q:

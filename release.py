@@ -13,19 +13,10 @@ import math
 import re
 from dataclasses import dataclass, field
 
-CATEGORIES = ("Movies", "TV Shows", "Games", "Anime", "Software", "Other")
+CATEGORIES = ("Movies", "TV Shows", "Games", "Anime", "Software", "Books", "Other")
 CATEGORY_ICONS = {
     "All": "🔎", "Movies": "🎬", "TV Shows": "📺", "Games": "🎮",
-    "Anime": "🎌", "Software": "💻", "Other": "📚",
-}
-# Newznab category ids sent to Prowlarr (a parent id also covers its sub-categories).
-PROWLARR_CATEGORIES = {
-    "Movies": [2000],
-    "TV Shows": [5000],
-    "Games": [1000, 4050],
-    "Anime": [5070],
-    "Software": [4000],
-    "Other": [3000, 7000, 8000],
+    "Anime": "🎌", "Software": "💻", "Books": "📚", "Other": "📦",
 }
 
 SORT_MODES = ("recommended", "cached", "quality", "seeders", "small", "large")
@@ -261,6 +252,11 @@ _MUSIC_BOOK_RE = re.compile(
     r"\b(flac|mp3|aac|discography|album|ost|soundtrack|320kbps|lossless|epub|pdf|ebook|audiobook|"
     r"mobi|azw3|cbz|cbr|comics?|magazine)\b"
 )
+_BOOK_EXTS = {"pdf", "epub", "mobi", "azw3", "cbz", "cbr"}
+_BOOK_RE = re.compile(
+    r"\b(epub|pdf|ebooks?|e books?|audiobooks?|audio books?|mobi|azw3|cbz|cbr|comics?|manga|magazines?|"
+    r"novels?|books?|textbooks?|paperback|hardcover)\b"
+)
 
 
 def _heuristic_category(title: str, source: str = "") -> str:
@@ -275,8 +271,9 @@ def _heuristic_category(title: str, source: str = "") -> str:
         return "TV Shows" if has_video or ext not in _NON_VIDEO_EXTS else "Other"
     if re.search(r"\b(fitgirl|repack|codex|plaza|gog|skidrow|elamigos|dodi|steam|game|games|pc game)\b", t)             and not has_video:
         return "Games"
-    if _MUSIC_BOOK_RE.search(t) or ext in {"mp3", "flac", "m4a", "aac", "wav", "ogg", "opus",
-                                           "pdf", "epub", "mobi", "azw3", "cbz", "cbr"}:
+    if not has_video and (_BOOK_RE.search(t) or ext in _BOOK_EXTS):
+        return "Books"
+    if _MUSIC_BOOK_RE.search(t) or ext in {"mp3", "flac", "m4a", "aac", "wav", "ogg", "opus"} | _BOOK_EXTS:
         return "Other" if not has_video else "Movies"
     if ext in _SOFTWARE_EXTS and not has_video:
         return "Software"
@@ -289,13 +286,15 @@ def _heuristic_category(title: str, source: str = "") -> str:
 
 
 def category_of(title: str, category_ids: tuple[int, ...] = (), source: str = "") -> str:
-    """Newznab ids when the source gave them (Prowlarr), cross-checked against the title's
+    """Category ids when the source gave them, cross-checked against the title's
     file type (indexers often mis-file ISOs, music or books under Movies); otherwise heuristics."""
     ids = [c for c in category_ids if isinstance(c, int)]
     found = ""
     has = lambda lo, hi: any(lo <= c < hi for c in ids)
     if 5070 in ids:
         found = "Anime"
+    elif has(7000, 8000) or 3030 in ids:  # Newznab books / comics / audiobooks
+        found = "Books"
     elif has(6000, 7000):
         found = "Other"
     elif has(5000, 6000) and has(2000, 3000):
@@ -324,7 +323,7 @@ def category_of(title: str, category_ids: tuple[int, ...] = (), source: str = ""
             ext in _NON_VIDEO_EXTS or _MUSIC_BOOK_RE.search(t)
         ):
             guess = _heuristic_category(title, source)
-            if guess in ("Software", "Games", "Other"):
+            if guess in ("Software", "Games", "Books", "Other"):
                 return guess
     return found
 
